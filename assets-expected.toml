@@ -1,14 +1,14 @@
-# Expected hand-model digests checked by wuji_sim.assets; see docs/assets.md.
+# Checkout and wheel digests for v2026.12.21 checked by wuji_sim.assets; see docs/assets.md.
 
 [hand2_2]
 description_repository = "https://github.com/wuji-technology/wuji-description"
-description_version = "v2026.11.18"
+description_version = "v2026.12.21"
 description_subdir = "hand2/hand2_2/body"
-digest = "9909aecbf491fbcd18052f1c2049b700afbaa015086ff55b5c51d5ca148fe766"
-files = 196
-bytes = 173496839
+digest = "6f5f7338af1fadeee495360d56d27cefa91e76ef9eece94aaff6d3c8b3588558"
+files = 180
+bytes = 162918795
 package = "wuji-hand2-2-description"
-package_version = "2026.11.18"
-package_digest = "657427aee3ac0bb78603e50c08c3ca398fa29a7569e4a8beb2a425cdb4effbec"
-package_files = 194
-package_bytes = 90366068
+package_version = "2026.12.21"
+package_digest = "72984528406e18e7e053941dc0c0e80a025ed4c4e3e31a6d81972e09188ee574"
+package_files = 178
+package_bytes = 79788024

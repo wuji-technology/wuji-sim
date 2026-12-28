@@ -55,8 +55,8 @@ SWEEP_ERROR_FLAG_RAD = 0.05
 # The four fingers sweep the same role together, so no finger is swept against neighbours held at open.
 SWEEP_FINGERS = ("index_finger", "middle_finger", "ring_finger", "pinky")
 SWEEP_THUMB_PREFIX = "thumb_"
-SWEEP_SERIES = ("q_des", "q", "qd", "tau_command", "tau_applied")
-SWEEP_SERIES_UNITS = {"q_des": "rad", "q": "rad", "qd": "rad/s", "tau_command": "N*m", "tau_applied": "N*m"}
+SWEEP_SERIES = ("q_des", "q", "qd", "actuator_force")
+SWEEP_SERIES_UNITS = {"q_des": "rad", "q": "rad", "qd": "rad/s", "actuator_force": "N*m"}
 # MuJoCo Warp stores the compiled joint ranges in float32 (1.57 rad reads back as 1.5700000524520874).
 JOINT_RANGE_ATOL = 1e-6  # rad
 
@@ -72,6 +72,7 @@ PREVIEW_TARGET_BODY = "scene_preview_target"
 FLOOR_CHECKER_RGB = {
     "mujoco": ([0.2, 0.3, 0.4], [0.1, 0.2, 0.3]),
     "mujoco_warp": ([0.2, 0.4, 0.3], [0.1, 0.3, 0.2]),
+    "motrixsim": ([0.4, 0.3, 0.5], [0.3, 0.2, 0.4]),
 }
 # The hand AABB is about 0.24 m, so 0.3 m keeps neighbours on the parallel-demo grid apart within one view.
 PARALLEL_SPACING_M = 0.3
@@ -388,7 +389,7 @@ def sweep_reference_record(joint_names: Sequence[str]) -> dict:
     return {
         "mode": "one window at a time: each thumb joint alone, then the four fingers' joints of one role together on "
         "one min-jerk time axis, each joint to its own inner limits; joints outside the window hold the open pose "
-        "under the same MIT law",
+        "under the same PD law",
         "grouping": f"thumb joints (suffix {SWEEP_THUMB_PREFIX}*) alone; finger joints <finger>_<role> grouped by "
         f"role over the fingers {list(SWEEP_FINGERS)}; windows ordered by their first joint in model order",
         "waypoints": list(SWEEP_WAYPOINTS),
@@ -483,9 +484,7 @@ def sweep_figure(rows: Sequence[Mapping], t: np.ndarray, series: Mapping[str, np
         ax.set_ylabel("q [rad]")
         ax.grid(True, alpha=0.3)
         tau_ax = ax.twinx()
-        tau_ax.plot(tw, series["tau_command"][window, j], color="C1", linewidth=0.8, label="tau_command")
-        tau_ax.plot(tw, series["tau_applied"][window, j], color="C3", linewidth=0.8, linestyle="--",
-                    label="tau_applied")
+        tau_ax.plot(tw, series["actuator_force"][window, j], color="C1", linewidth=0.8, label="actuator_force")
         tau_ax.set_ylabel("tau [N*m]")
         if j == 0:
             handles = ax.get_legend_handles_labels()[0] + tau_ax.get_legend_handles_labels()[0]

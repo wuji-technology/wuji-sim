@@ -8,7 +8,7 @@ import mujoco
 import mujoco_warp as mjw
 import numpy as np
 
-from wuji_sim import assets, conventions, framing, mit, profiles, records, scene
+from wuji_sim import assets, conventions, framing, gains, profiles, records, scene
 from wuji_sim.platforms import mujoco_warp as platform
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "_shared"))
@@ -21,7 +21,11 @@ WORLD = 0
 CAMERA = scene.PREVIEW_CAMERA
 VIDEO_FPS = 25
 RENDERING = "Warp physics / MuJoCo rendering"
-CONTROL_LAW = "tau = clip(kp*(q_des-q) + kd*(qd_des-qd) + tau_ff, -tau_limit, tau_limit)"
+CONTROL_LAW = "tau = clip(kp*(clip(q_des, q_min, q_max) - q) - kd*qd, -tau_limit, tau_limit)"
+COMPUTED_BY = (
+    "the hand model's position actuators in MuJoCo Warp on the GPU (float32); the host writes ctrl = q_des once per "
+    "control step"
+)
 
 
 def steps_per_frame(period: float) -> int:
@@ -30,13 +34,6 @@ def steps_per_frame(period: float) -> int:
     if steps < 1 or not math.isclose(ratio, steps, rel_tol=1e-9):
         raise ValueError(f"video frame period 1/{VIDEO_FPS} s is not a whole number of {period} s control steps")
     return steps
-
-
-def upload(buffers: platform.MitBuffers, cmd: mit.MitCommand, nworld: int) -> None:
-    shape = (nworld, len(cmd.joint_names))
-    for name in platform.MIT_FIELDS:
-        value = np.broadcast_to(getattr(cmd, name), shape)
-        getattr(buffers, name).assign(np.ascontiguousarray(value, dtype=np.float32))
 
 
 def main(argv: list[str]) -> None:
@@ -53,7 +50,7 @@ def main(argv: list[str]) -> None:
 
     asset = assets.resolve(args.hand, args.asset_root, strict=args.strict)
     print(asset.describe())
-    task = pen_spin.load(args.group, args.clip, args.cache_dir)
+    task = pen_spin.load(args.clip, args.cache_dir)
     print(task.describe())
     reference = task.reference
     policy = pen_spin.Policy(task.model)
@@ -67,38 +64,35 @@ def main(argv: list[str]) -> None:
         scene.add_scene(model_source, args.hand, view)
         pen_spin.add_pen_scene(model_source, args.hand, wrist, pen_spin.to_world(reference.pen_pose(0), wrist))
 
-    loaded = platform.load(asset.mjcf, nworld=NWORLD, scene=build, description_version=asset.expected_version)
+    loaded = platform.load(asset.mjcf, nworld=NWORLD, scene=build, overrides=pen_spin.mujoco_overrides(),
+                           description_version=asset.expected_version)
     joint_names = loaded.joint_names
     pen_spin.check_joint_order(joint_names, args.hand)
-    n = len(joint_names)
+    pen_spin.check_torque_limits(task, loaded.tau_limit)
     timestep = float(loaded.model.opt.timestep)
     substeps = scene.whole_steps(pen_spin.CONTROL_DT, timestep)
     qpos_adr, dof_adr, act_ids = list(loaded.qpos_adr), list(loaded.dof_adr), list(loaded.actuator_ids)
     pen_adr = pen_spin.pen_qpos_adr(loaded.model)
-    kp, kd = pen_spin.gains()
-    gains = {"kp": kp, "kd": kd, "tau_ff": np.zeros(n)}
-    # The policy was trained on position targets alone.
-    qd_des = np.zeros(n)
-    stability = platform.mit_stability(loaded, kp, kd)
-    platform.set_mit_gains(loaded, kp, kd)
+    kp, kd = task.kp, task.kd
+    stability = platform.check_gain_stability(loaded, kp, kd)
+    platform.set_gains(loaded, kp, kd)
     print(
-        f"MIT stability ({stability['control_path']}): max ratio {stability['max_ratio']:.3f} "
+        f"gain stability: max kp*dt^2/I {stability['max_ratio']:.3f} "
         f"at {stability['max_joint']} (dt {timestep:g} s, limit {stability['limit']:g})"
     )
-    buffers = platform.mit_buffers(loaded)
     residual = pen_spin.ResidualAction(task.config)
     last_action = np.zeros(pen_spin.ACTION_DIM, dtype=np.float32)
+    joint_vel = pen_spin.JointVelocity(timestep)
 
     control = {
         "law": CONTROL_LAW,
-        "computed_by": "wuji_sim.platforms.mujoco_warp.mit_ctrl_kernel on the GPU (float32)",
+        "computed_by": COMPUTED_BY,
         "targets_computed_by": "the policy on the CPU, from the joint state and pen pose read back every control step",
         "kp": kp.tolist(),
         "kd": kd.tolist(),
-        "qd_des": 0.0,
-        "tau_ff": 0.0,
-        "gains_source": "the gains the policy was trained with",
-        "units": {"kp": "N*m/rad", "kd": "N*m*s/rad", "tau_ff": "N*m", "tau_limit": "N*m",
+        "gains_source": pen_spin.GAINS_SOURCE,
+        "joint_velocity_observation": joint_vel.record(),
+        "units": {"kp": "N*m/rad", "kd": "N*m*s/rad", "tau_limit": "N*m",
                   "control_period": "s", "physics_timestep": "s", "q": "rad", "qd": "rad/s"},
         "control_period": pen_spin.CONTROL_DT,
         "physics_timestep": timestep,
@@ -108,6 +102,10 @@ def main(argv: list[str]) -> None:
         "tau_limit": list(loaded.tau_limit),
         "stability": stability,
     }
+    # MuJoCo Warp keeps impratio as its inverse square root.
+    contact = {"impratio": 1.0 / float(loaded.m.opt.impratio_invsqrt.numpy().reshape(-1)[WORLD]) ** 2,
+               "solref": loaded.report["effective_values"]["contact"]["geom_solref"]["values"],
+               "cone": mjw.ConeType(loaded.m.opt.cone).name.lower()}
 
     def pen_pose() -> np.ndarray:
         return loaded.d.qpos.numpy()[WORLD, pen_adr:pen_adr + 7]
@@ -120,22 +118,23 @@ def main(argv: list[str]) -> None:
         qpos[WORLD, pen_adr:pen_adr + 7] = pen_spin.to_world(reference.pen_pose(step), wrist)
         loaded.d.qpos.assign(qpos)
         residual.reset()
+        joint_vel.reset()
         last_action = np.zeros(pen_spin.ACTION_DIM, dtype=np.float32)
 
     def advance(step: int, peak: dict) -> None:
         nonlocal last_action
         if step > 0 and reference.restart(step):
             reset(step)
-        qpos, qvel = loaded.d.qpos.numpy()[WORLD], loaded.d.qvel.numpy()[WORLD]
+        qpos = loaded.d.qpos.numpy()[WORLD]
         pen_local = pen_spin.to_wrist_local(qpos[pen_adr:pen_adr + 7], wrist)
-        obs = pen_spin.observation(reference.command(step), qpos[qpos_adr], qvel[dof_adr], pen_local, last_action)
+        obs = pen_spin.observation(reference.command(step), qpos[qpos_adr], joint_vel.value, pen_local, last_action)
         last_action = policy(obs)
-        q_des = residual.step(last_action, reference.joint_pos(step))
-        upload(buffers, mit.MitCommand(joint_names, q_des, qd_des, **gains), NWORLD)
-        platform.apply_mit(loaded, buffers)
+        # The policy outputs a raw action; ResidualAction.step turns it into the position target written to ctrl.
+        platform.set_position_target(loaded, residual.step(last_action, reference.joint_pos(step)))
         for _ in range(substeps):
             mjw.step(loaded.m, loaded.d)
             platform.check_capacity(loaded, peak)
+            joint_vel.update(loaded.d.qvel.numpy()[WORLD, dof_adr])
 
     reset(0)
     scene_results = pen_spin.scene_record(args.hand, view, wrist)
@@ -162,6 +161,7 @@ def main(argv: list[str]) -> None:
             "nworld": NWORLD,
             "policy": {**task.record(), "inference": policy.record()},
             "control": control,
+            "contact": contact,
             "pen": pen_spin.pen_record(),
             "replay": replay,
             "video": {"path": str(video.path), "camera": CAMERA, "fps": VIDEO_FPS, "frames": video.frames,
@@ -175,7 +175,7 @@ def main(argv: list[str]) -> None:
     else:
         results = {"scene": scene_results, "nworld": NWORLD,
                    "policy": {**task.record(), "inference": policy.record()}, "control": control,
-                   "pen": pen_spin.pen_record()}
+                   "contact": contact, "pen": pen_spin.pen_record()}
         record = run.write(asset=asset.to_record(), load_report=loaded.report, results=results, rendering=RENDERING)
         print(f"record: {record.resolve()}")
         print("artifacts: 0")
@@ -197,7 +197,7 @@ if __name__ == "__main__":
         assets.AssetError,
         pen_spin.PenSpinError,
         profiles.ProfileError,
-        mit.MitStabilityError,
+        gains.GainStabilityError,
         records.RecordError,
         conventions.ViewerError,
         FileExistsError,

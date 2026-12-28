@@ -14,7 +14,7 @@ DEMO = "01_load_and_view"
 RENDERING = "Isaac Lab physics / Isaac Sim RTX camera rendering"
 IMAGE_WIDTH = 640
 IMAGE_HEIGHT = 480
-FOVY_DEG = 45.0  # matches wuji_sim.scene's MuJoCo camera fovy
+FOVY_DEG = 45.0
 
 
 def target_position(loaded: platform.Loaded, hand: str) -> np.ndarray:
@@ -70,8 +70,8 @@ def main(argv: list[str]) -> None:
             # The implicit actuator has zero gain until set here; without kp/kd the hand would go slack.
             n = len(loaded.joint_names)
             kp, kd = np.full(n, scene.DEMO_KP), np.full(n, scene.DEMO_KD)
-            platform.set_mit_gains(loaded, kp, kd)
-            platform.set_command(loaded, zeros, zeros, zeros)
+            platform.set_gains(loaded, kp, kd)
+            platform.set_position_target(loaded, zeros)
             results = {"scene": scene.scene_record(args.hand, view), "qpos": "zeros"}
 
             if args.headless:

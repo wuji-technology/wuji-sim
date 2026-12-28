@@ -10,7 +10,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from wuji_sim import assets, conventions, framing, mit, profiles, records, scene
+from wuji_sim import assets, conventions, framing, gains, profiles, records, scene
 from wuji_sim.platforms import mujoco as platform
 
 DEMO = "03_mit_tracking"
@@ -42,7 +42,7 @@ def write_trajectory_csv(path: Path, joint_names: Sequence[str], t: np.ndarray, 
 
 
 def main(argv: list[str]) -> None:
-    parser = argparse.ArgumentParser(description="Track the preset pose sequence with MIT torque control.")
+    parser = argparse.ArgumentParser(description="Track the preset pose sequence with joint position targets.")
     assets.add_cli_args(parser)
     records.add_cli_args(parser)
     scene.add_cli_args(parser)
@@ -71,24 +71,24 @@ def main(argv: list[str]) -> None:
     joint_names = loaded.joint_names
     n = len(joint_names)
     qpos_adr = list(loaded.qpos_adr)
-    dof_adr = list(loaded.dof_adr)
     actuator_ids = list(loaded.actuator_ids)
     tau_limit = np.array(loaded.tau_limit)
     kp = np.full(n, scene.DEMO_KP)
     kd = np.full(n, scene.DEMO_KD)
     tau_ff = np.zeros(n)
-    stability = platform.mit_stability(loaded, kp, kd)
-    platform.set_mit_gains(loaded, kp, kd)
-    print(f"MIT stability ({stability['control_path']}): max ratio {stability['max_ratio']:.3f} "
+    stability = platform.check_gain_stability(loaded, kp, kd)
+    platform.set_gains(loaded, kp, kd)
+    print(f"gain stability: max kp*dt^2/I {stability['max_ratio']:.3f} "
           f"at {stability['max_joint']} (dt {timestep:g} s, limit {stability['limit']:g})")
 
     control = {
-        "law": "tau = clip(kp*(q_des-q) + kd*(qd_des-qd) + tau_ff, -tau_limit, tau_limit)",
+        "law": "tau = clip(kp*(clip(q_des, q_min, q_max) - q) + kd*(qd_des - qd) + tau_ff, -tau_limit, tau_limit)",
+        "command": "set_mit_command",
         "kp": scene.DEMO_KP,
         "kd": scene.DEMO_KD,
         "tau_ff": 0.0,
         "units": {"kp": "N*m/rad", "kd": "N*m*s/rad", "tau_ff": "N*m", "tau_limit": "N*m",
-                  "control_period": "s", "q": "rad", "qd": "rad/s"},
+                  "control_period": "s", "q": "rad", "qd": "rad/s", "qd_des": "rad/s"},
         "control_period": timestep,
         "joint_order": list(joint_names),
         "actuator_ids": actuator_ids,
@@ -112,16 +112,14 @@ def main(argv: list[str]) -> None:
             frame_started = time.perf_counter()
             for step in range(n_steps):
                 q_des, qd_des = scene.tracking_reference(joint_names, step * timestep)
-                cmd = mit.MitCommand(joint_names, q_des, qd_des, kp, kd, tau_ff)
                 q = data.qpos[qpos_adr]
-                tau = mit.mit_torque(cmd, q, data.qvel[dof_adr], tau_limit)
                 errors[step] = q_des - q
                 if args.write_trajectory:
                     q_des_series[step] = q_des
                     q_series[step] = q
-                saturated += np.abs(tau) >= tau_limit
-                data.ctrl[actuator_ids] = kp * q_des + kd * qd_des + tau_ff
+                platform.set_mit_command(loaded, q_des, qd_des, tau_ff)
                 mujoco.mj_step(model, data)
+                saturated += np.abs(data.actuator_force[actuator_ids]) >= tau_limit
                 if (step + 1) % frame_steps == 0:
                     video.append(renderer.render(data, VIDEO_CAMERA))
                     display.sync()
@@ -178,7 +176,7 @@ def main(argv: list[str]) -> None:
 
         def frame(t: float) -> None:
             q_des, qd_des = scene.tracking_reference(joint_names, t % duration)
-            data.ctrl[actuator_ids] = kp * q_des + kd * qd_des + tau_ff
+            platform.set_mit_command(loaded, q_des, qd_des, tau_ff)
             mujoco.mj_step(model, data)
 
         with scene.Display(model, data, view, headless=False) as display:
@@ -188,6 +186,6 @@ def main(argv: list[str]) -> None:
 if __name__ == "__main__":
     try:
         main(sys.argv)
-    except (assets.AssetError, profiles.ProfileError, mit.MitStabilityError, records.RecordError,
+    except (assets.AssetError, profiles.ProfileError, gains.GainStabilityError, records.RecordError,
             conventions.ViewerError, FileExistsError) as exc:
         sys.exit(f"error: {exc}")

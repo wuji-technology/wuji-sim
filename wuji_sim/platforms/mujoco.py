@@ -40,9 +40,28 @@ def load(
     return _mjcf.Loaded(**build.loaded_fields(), report=report)
 
 
-def mit_stability(loaded: _mjcf.Loaded, kp: Sequence[float], kd: Sequence[float]) -> dict:
-    return _mjcf.mit_stability(loaded, kp, kd)
+def check_gain_stability(loaded: _mjcf.Loaded, kp: Sequence[float], kd: Sequence[float]) -> dict:
+    return _mjcf.check_gain_stability(loaded, kp, kd)
 
 
-def set_mit_gains(loaded: _mjcf.Loaded, kp: Sequence[float], kd: Sequence[float]) -> None:
+def set_gains(loaded: _mjcf.Loaded, kp: Sequence[float], kd: Sequence[float]) -> None:
     _mjcf.set_host_gains(loaded, kp, kd)
+
+
+def set_position_target(loaded: _mjcf.Loaded, q_des: Sequence[float], *, data: mujoco.MjData | None = None) -> None:
+    """Write the joint targets to `data` (default `loaded.data`); a CPU replay can pass its own MjData on the same
+    model. Clears a MIT feedforward left on the model by set_mit_command."""
+    _mjcf.set_host_position_target(loaded, loaded.data if data is None else data, q_des)
+
+
+def set_mit_command(
+    loaded: _mjcf.Loaded,
+    q_des: Sequence[float],
+    qd_des: Sequence[float],
+    tau_ff: Sequence[float],
+    *,
+    data: mujoco.MjData | None = None,
+) -> None:
+    """Drive tau = clip(kp*(clip(q_des) - q) + kd*(qd_des - qd) + tau_ff, +-tau_limit); one value per joint.
+    kd*qd_des + tau_ff goes into the model's actuator biasprm, so it applies to every MjData stepped on that model."""
+    _mjcf.set_host_mit_command(loaded, loaded.data if data is None else data, q_des, qd_des, tau_ff)

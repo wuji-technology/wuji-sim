@@ -6,7 +6,7 @@ import sys
 import mujoco_warp as mjw
 import numpy as np
 
-from wuji_sim import assets, conventions, framing, mit, profiles, records, scene
+from wuji_sim import assets, conventions, framing, gains, profiles, records, scene
 from wuji_sim.platforms import mujoco_warp as platform
 
 DEMO = "04_sweep_joints"
@@ -15,11 +15,16 @@ WORLD = 0
 CAMERA = scene.PREVIEW_CAMERA
 VIDEO_FPS = 25
 RENDERING = "Warp physics / MuJoCo rendering"
-CONTROL_LAW = "tau = clip(kp*(q_des-q) + kd*(qd_des-qd) + tau_ff, -tau_limit, tau_limit)"
-TAU_APPLIED = (
-    "d.qfrc_actuator of world 0 at the joint dof after mjw.step: the actuator torque that step applied after the "
-    "general-actuator forcerange and joint actuatorfrcrange clamps; frictionloss, joint-limit and contact forces "
-    "are not included"
+CONTROL_LAW = "tau = clip(kp*(clip(q_des, q_min, q_max) - q) + kd*(qd_des - qd) + tau_ff, -tau_limit, tau_limit)"
+COMPUTED_BY = (
+    "the hand model's position actuators in MuJoCo Warp on the GPU (float32); before every physics step the host "
+    "calls set_mit_command, which writes ctrl = q_des and kd*qd_des + tau_ff into the actuators' bias constant term"
+)
+ACTUATOR_FORCE = (
+    "d.actuator_force of world 0 for each joint's position actuator after mjw.step: the torque that step applied "
+    "after the ctrlrange and forcerange clamps, equal to d.qfrc_actuator at the joint dof; frictionloss, joint-limit "
+    "and contact forces are not included; it includes kd*qd_des + tau_ff, which set_mit_command writes into the "
+    "position actuator's bias constant term"
 )
 
 
@@ -31,17 +36,11 @@ def steps_per_frame(timestep: float) -> int:
     return steps
 
 
-def upload(buffers: platform.MitBuffers, cmd: mit.MitCommand, nworld: int) -> None:
-    shape = (nworld, len(cmd.joint_names))
-    for name in platform.MIT_FIELDS:
-        value = np.broadcast_to(getattr(cmd, name), shape)
-        getattr(buffers, name).assign(np.ascontiguousarray(value, dtype=np.float32))
-
-
 def main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
-        description="Sweep each joint between its inner limits with MIT torque control on MuJoCo Warp, one joint "
-        "at a time; records a video of world 0."
+        description="Sweep each joint between its inner limits with joint position targets on MuJoCo Warp, one joint "
+        "group at a time (each thumb joint alone, then the same joint of the other four fingers together); records "
+        "a video of world 0."
     )
     assets.add_cli_args(parser)
     records.add_cli_args(parser)
@@ -68,18 +67,19 @@ def main(argv: list[str]) -> None:
     frame_steps = steps_per_frame(timestep)
     n = len(joint_names)
     steps = scene.whole_steps(scene.sweep_duration(joint_names), timestep)
-    gains = {"kp": np.full(n, scene.DEMO_KP), "kd": np.full(n, scene.DEMO_KD), "tau_ff": np.zeros(n)}
-    stability = platform.mit_stability(loaded, gains["kp"], gains["kd"])
-    platform.set_mit_gains(loaded, gains["kp"], gains["kd"])
-    print(f"MIT stability ({stability['control_path']}): max ratio {stability['max_ratio']:.3f} "
+    demo_gains = {"kp": np.full(n, scene.DEMO_KP), "kd": np.full(n, scene.DEMO_KD)}
+    tau_ff = np.zeros(n)
+    stability = platform.check_gain_stability(loaded, demo_gains["kp"], demo_gains["kd"])
+    platform.set_gains(loaded, demo_gains["kp"], demo_gains["kd"])
+    print(f"gain stability: max kp*dt^2/I {stability['max_ratio']:.3f} "
           f"at {stability['max_joint']} (dt {timestep:g} s, limit {stability['limit']:g})")
     qpos_adr, dof_adr, act_ids = list(loaded.qpos_adr), list(loaded.dof_adr), list(loaded.actuator_ids)
     tau_limit = np.array(loaded.tau_limit, dtype=np.float32)
-    buffers = platform.mit_buffers(loaded)
 
     control = {
         "law": CONTROL_LAW,
-        "computed_by": "wuji_sim.platforms.mujoco_warp.mit_ctrl_kernel on the GPU (float32)",
+        "command": "set_mit_command",
+        "computed_by": COMPUTED_BY,
         "kp": scene.DEMO_KP,
         "kd": scene.DEMO_KD,
         "tau_ff": 0.0,
@@ -91,6 +91,7 @@ def main(argv: list[str]) -> None:
             "control_period": "s",
             "q": "rad",
             "qd": "rad/s",
+            "qd_des": "rad/s",
         },
         "control_period": timestep,
         "updates_per_physics_step": 1,
@@ -121,17 +122,12 @@ def main(argv: list[str]) -> None:
             video.append(renderer.render(platform.host_data(loaded, WORLD), CAMERA))
             for k in range(steps):
                 q_des, qd_des, active[k] = scene.sweep_reference(joint_names, ranges, t[k])
-                cmd = mit.MitCommand(joint_names, q_des, qd_des, **gains)
-                upload(buffers, cmd, NWORLD)
-                platform.apply_mit(loaded, buffers)
+                platform.set_mit_command(loaded, q_des, qd_des, tau_ff)
                 series["q_des"][k] = q_des
                 series["q"][k] = loaded.d.qpos.numpy()[WORLD, qpos_adr]
                 series["qd"][k] = loaded.d.qvel.numpy()[WORLD, dof_adr]
-                series["tau_command"][k] = mit.mit_torque(
-                    cmd, loaded.d.qpos.numpy()[WORLD, qpos_adr], loaded.d.qvel.numpy()[WORLD, dof_adr], tau_limit
-                )
                 mjw.step(loaded.m, loaded.d)
-                series["tau_applied"][k] = loaded.d.qfrc_actuator.numpy()[WORLD, dof_adr]
+                series["actuator_force"][k] = loaded.d.actuator_force.numpy()[WORLD, act_ids]
                 platform.check_capacity(loaded, peak)
                 if (k + 1) % frame_steps == 0:
                     video.append(renderer.render(platform.host_data(loaded, WORLD), CAMERA))
@@ -140,7 +136,7 @@ def main(argv: list[str]) -> None:
                     display.sync()
 
         error = series["q_des"] - series["q"]
-        saturated = np.abs(series["tau_command"]) >= tau_limit
+        saturated = np.abs(series["actuator_force"]) >= tau_limit
         rows = scene.sweep_joint_table(joint_names, description, effective, active, series["q"], error, saturated)
         flagged = scene.sweep_flags(rows)
         csv_path = run.artifact_path("timeseries", ".csv")
@@ -159,7 +155,7 @@ def main(argv: list[str]) -> None:
                 "duration_s": steps * timestep,
                 "steps": steps,
                 "error_definition": f"q_des(t) - q(t) of world {WORLD}, sampled before each physics step",
-                "saturation_definition": "|tau_command| >= float32 tau_limit",
+                "saturation_definition": "|actuator_force| >= float32 tau_limit",
                 "active_window": "the sweep window of the joint's group (see reference.windows); run = the whole "
                                  "sweep, including holding open while other windows move",
                 "error_flag_rad": scene.SWEEP_ERROR_FLAG_RAD,
@@ -172,9 +168,7 @@ def main(argv: list[str]) -> None:
                 "units": {"t_s": "s", **scene.SWEEP_SERIES_UNITS},
                 "sample_period_s": timestep,
                 "q_qd": f"d.qpos / d.qvel of world {WORLD} at the joint, sampled before each physics step",
-                "tau_command": "clipped MIT torque from mit.mit_torque on the host, using the pre-step q and qd of "
-                               f"world {WORLD}; d.ctrl holds the affine actuator input kp*q_des + kd*qd_des + tau_ff",
-                "tau_applied": TAU_APPLIED,
+                "actuator_force": ACTUATOR_FORCE,
             },
             "figure": str(figure_path),
             "video": {
@@ -208,9 +202,7 @@ def main(argv: list[str]) -> None:
 
         def frame(t: float) -> None:
             q_des, qd_des, _ = scene.sweep_reference(joint_names, ranges, t)
-            cmd = mit.MitCommand(joint_names, q_des, qd_des, **gains)
-            upload(buffers, cmd, NWORLD)
-            platform.apply_mit(loaded, buffers)
+            platform.set_mit_command(loaded, q_des, qd_des, tau_ff)
             mjw.step(loaded.m, loaded.d)
             platform.check_capacity(loaded, peak)
             platform.host_data(loaded, WORLD)
@@ -222,6 +214,6 @@ def main(argv: list[str]) -> None:
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except (assets.AssetError, profiles.ProfileError, mit.MitStabilityError, records.RecordError,
+    except (assets.AssetError, profiles.ProfileError, gains.GainStabilityError, records.RecordError,
             scene.JointTableError, conventions.ViewerError, FileExistsError) as exc:
         sys.exit(f"error: {exc}")

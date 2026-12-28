@@ -10,47 +10,42 @@ from pathlib import Path
 
 import numpy as np
 
-from wuji_sim import assets, conventions, framing, mit, profiles, records, scene, scene_isaaclab
+from wuji_sim import assets, conventions, framing, gains, profiles, records, scene, scene_isaaclab
 from wuji_sim.platforms import isaaclab as platform
 
 DEMO = "04_sweep_joints"
 RENDERING = "Isaac Lab physics / Isaac Sim RTX camera rendering"
 VIDEO_FPS = 25
 VIDEO_CAMERA = scene.PREVIEW_CAMERA
-CONTROL_LAW = "tau = clip(kp*(q_des-q) + kd*(qd_des-qd) + tau_ff, -tau_limit, tau_limit)"
-TAU_APPLIED = (
+CONTROL_LAW = "tau = clip(kp*(clip(q_des, q_min, q_max) - q) + kd*(qd_des - qd) + tau_ff, -tau_limit, tau_limit)"
+ACTUATOR_FORCE = (
     "Isaac Lab ImplicitActuator applied_effort read after sim.step: approximate actuator effort telemetry that "
-    "Isaac Lab computes from the pre-step state, not an effort reported by PhysX; it is not the unclipped MIT "
-    "reference and does not include external contact forces"
+    "Isaac Lab computes from the pre-step state, not an effort reported by PhysX; it does not include external "
+    "contact forces"
 )
-# Applied offline by PARITY_THRESHOLDS_SOURCE, never to this run: 2*x rounded up >= x would always pass.
+# How PARITY_THRESHOLDS was derived; applied to this run's own error, 2*x rounded up >= x would always pass.
 PARITY_THRESHOLD_FORMULA = "round_up_to_2_sig_figs(2 * observed_rad)"
-PARITY_THRESHOLDS_SOURCE: str | None = (
-    "independent MuJoCo vs Isaac Lab measurement, 2 deterministic runs: MuJoCo 03/04 run with its trajectory "
-    "output enabled, then Isaac Lab 03/04 run with --reference-trajectory pointed at that file; threshold = "
-    "observed x 2 rounded up to 2 significant figures"
-)
 PARITY_THRESHOLDS: dict[str, dict[str, float]] | None = {
-    "l_thumb_cmc_flex": {"max_abs_rad": 0.052, "rms_rad": 0.0074},
-    "l_thumb_cmc_abd": {"max_abs_rad": 0.047, "rms_rad": 0.0068},
-    "l_thumb_mcp": {"max_abs_rad": 0.056, "rms_rad": 0.008},
-    "l_thumb_ip": {"max_abs_rad": 0.055, "rms_rad": 0.0079},
-    "l_index_finger_mcp_flex": {"max_abs_rad": 0.058, "rms_rad": 0.0082},
-    "l_index_finger_mcp_abd": {"max_abs_rad": 0.030, "rms_rad": 0.0043},
-    "l_index_finger_pip": {"max_abs_rad": 0.067, "rms_rad": 0.0097},
-    "l_index_finger_dip": {"max_abs_rad": 0.055, "rms_rad": 0.0079},
-    "l_middle_finger_mcp_flex": {"max_abs_rad": 0.058, "rms_rad": 0.0082},
-    "l_middle_finger_mcp_abd": {"max_abs_rad": 0.031, "rms_rad": 0.0043},
-    "l_middle_finger_pip": {"max_abs_rad": 0.067, "rms_rad": 0.0097},
-    "l_middle_finger_dip": {"max_abs_rad": 0.055, "rms_rad": 0.0079},
-    "l_ring_finger_mcp_flex": {"max_abs_rad": 0.058, "rms_rad": 0.0082},
-    "l_ring_finger_mcp_abd": {"max_abs_rad": 0.031, "rms_rad": 0.0044},
-    "l_ring_finger_pip": {"max_abs_rad": 0.067, "rms_rad": 0.0097},
-    "l_ring_finger_dip": {"max_abs_rad": 0.055, "rms_rad": 0.0079},
-    "l_pinky_mcp_flex": {"max_abs_rad": 0.057, "rms_rad": 0.0082},
-    "l_pinky_mcp_abd": {"max_abs_rad": 0.033, "rms_rad": 0.0059},
-    "l_pinky_pip": {"max_abs_rad": 0.067, "rms_rad": 0.0097},
-    "l_pinky_dip": {"max_abs_rad": 0.055, "rms_rad": 0.0079},
+    "thumb_cmc_flex": {"max_abs_rad": 0.052, "rms_rad": 0.0074},
+    "thumb_cmc_abd": {"max_abs_rad": 0.047, "rms_rad": 0.0068},
+    "thumb_mcp": {"max_abs_rad": 0.056, "rms_rad": 0.008},
+    "thumb_ip": {"max_abs_rad": 0.055, "rms_rad": 0.0079},
+    "index_finger_mcp_flex": {"max_abs_rad": 0.058, "rms_rad": 0.0082},
+    "index_finger_mcp_abd": {"max_abs_rad": 0.030, "rms_rad": 0.0043},
+    "index_finger_pip": {"max_abs_rad": 0.067, "rms_rad": 0.0097},
+    "index_finger_dip": {"max_abs_rad": 0.055, "rms_rad": 0.0079},
+    "middle_finger_mcp_flex": {"max_abs_rad": 0.058, "rms_rad": 0.0082},
+    "middle_finger_mcp_abd": {"max_abs_rad": 0.031, "rms_rad": 0.0043},
+    "middle_finger_pip": {"max_abs_rad": 0.067, "rms_rad": 0.0097},
+    "middle_finger_dip": {"max_abs_rad": 0.055, "rms_rad": 0.0079},
+    "ring_finger_mcp_flex": {"max_abs_rad": 0.058, "rms_rad": 0.0082},
+    "ring_finger_mcp_abd": {"max_abs_rad": 0.031, "rms_rad": 0.0044},
+    "ring_finger_pip": {"max_abs_rad": 0.067, "rms_rad": 0.0097},
+    "ring_finger_dip": {"max_abs_rad": 0.055, "rms_rad": 0.0079},
+    "pinky_mcp_flex": {"max_abs_rad": 0.057, "rms_rad": 0.0082},
+    "pinky_mcp_abd": {"max_abs_rad": 0.033, "rms_rad": 0.0059},
+    "pinky_pip": {"max_abs_rad": 0.067, "rms_rad": 0.0097},
+    "pinky_dip": {"max_abs_rad": 0.055, "rms_rad": 0.0079},
 }
 
 
@@ -126,18 +121,28 @@ def parity_results(joint_names: Sequence[str], q_isaac: np.ndarray, q_reference:
     return {"max_abs_rad": float(max_abs.max()), "rms_rad": float(rms.max()), "joints": joints}
 
 
-def apply_parity_thresholds(joints: dict[str, dict], thresholds: dict[str, dict[str, float]] | None,
-                            source: str | None) -> tuple[str, str | None]:
+def _threshold_for(thresholds: dict[str, dict[str, float]] | None, name: str) -> dict[str, float] | None:
+    if thresholds is None:
+        return None
+    if name in thresholds:
+        return thresholds[name]
+    for prefix in conventions.HAND_PREFIXES.values():
+        if name.startswith(prefix):
+            return thresholds.get(name.removeprefix(prefix))
+    return None
+
+
+def apply_parity_thresholds(joints: dict[str, dict], thresholds: dict[str, dict[str, float]] | None) -> str:
     # Thresholds come only from the fixed table; deriving them from `joints` would make every check pass.
-    has_fixed_threshold = thresholds is not None and any(name in thresholds for name in joints)
+    has_fixed_threshold = thresholds is not None and any(_threshold_for(thresholds, name) is not None for name in joints)
     for name, entry in joints.items():
-        threshold = None if thresholds is None else thresholds.get(name)
+        threshold = _threshold_for(thresholds, name)
         entry["threshold"] = threshold
         entry["pass"] = (None if threshold is None else
                          {key: entry[key] <= threshold[key] for key in ("max_abs_rad", "rms_rad")})
     if has_fixed_threshold:
-        return "configured", source
-    return "no fixed threshold for this joint set", None
+        return "configured"
+    return "no fixed threshold for this joint set"
 
 
 def comparison_figure(joint_names: Sequence[str], t: np.ndarray, q_isaac: np.ndarray, q_reference: np.ndarray,
@@ -169,7 +174,8 @@ def comparison_figure(joint_names: Sequence[str], t: np.ndarray, q_isaac: np.nda
 
 def main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
-        description="Sweep each joint between its inner limits with MIT torque control, one joint at a time."
+        description="Sweep each joint between its inner limits with PD position control, one joint group at a time: "
+        "each thumb joint alone, then the same joint of the other four fingers together."
     )
     assets.add_cli_args(parser)
     records.add_cli_args(parser)
@@ -178,10 +184,9 @@ def main(argv: list[str]) -> None:
         "--reference-trajectory", type=Path, default=None,
         help="proprioception CSV from another platform's run of this demo (same schema as "
              "results.proprioception.csv, written by wuji_sim.scene.write_sweep_csv), with the same joint "
-             "order and an identical time grid; when given, results.parity reports the per-joint observed "
-             "max/RMS |q_isaac - q_reference|. The pass/fail threshold is a fixed constant "
-             "(PARITY_THRESHOLDS) filled in only after an independent prior measurement; it is never "
-             "computed from this run; headless only",
+             "order and an identical time grid; results.parity then reports the per-joint max/RMS "
+             "|q_isaac - q_reference| and checks it against PARITY_THRESHOLDS for the joints listed there; "
+             "headless only",
     )
     args = parser.parse_args(argv[1:])
     if args.reference_trajectory is not None and not args.headless:
@@ -214,15 +219,15 @@ def main(argv: list[str]) -> None:
                 camera = scene_isaaclab.add_camera(loaded, VIDEO_CAMERA, width=width, height=height,
                                                    fovy_deg=view.fovy_deg)
 
-            # Cameras need this reset; it replays physics from USD, discarding MIT gains and joint state set before it.
+            # Cameras need this reset; it replays physics from USD, discarding gains and joint state set before it.
             loaded.sim.reset()
 
             kp = np.full(n, scene.DEMO_KP)
             kd = np.full(n, scene.DEMO_KD)
             tau_ff = np.zeros(n)
-            stability = platform.mit_stability(loaded, kp, kd)
-            platform.set_mit_gains(loaded, kp, kd)
-            print(f"MIT stability ({stability['control_path']}): max ratio {stability['max_ratio']:.3f} "
+            stability = platform.check_gain_stability(loaded, kp, kd)
+            platform.set_gains(loaded, kp, kd)
+            print(f"gain stability: max kp*dt^2/I {stability['max_ratio']:.3f} "
                   f"at {stability['max_joint']} (dt {timestep:g} s, limit {stability['limit']:g})")
 
             zeros = [0.0] * n
@@ -230,11 +235,12 @@ def main(argv: list[str]) -> None:
 
             control = {
                 "law": CONTROL_LAW,
+                "command": "set_mit_command",
                 "kp": scene.DEMO_KP,
                 "kd": scene.DEMO_KD,
                 "tau_ff": 0.0,
                 "units": {"kp": "N*m/rad", "kd": "N*m*s/rad", "tau_ff": "N*m", "tau_limit": "N*m",
-                          "control_period": "s", "q": "rad", "qd": "rad/s"},
+                          "control_period": "s", "q": "rad", "qd": "rad/s", "qd_des": "rad/s"},
                 "control_period": timestep,
                 "joint_order": list(joint_names),
                 "actuator_ids": list(loaded.joint_ids),
@@ -262,14 +268,11 @@ def main(argv: list[str]) -> None:
                 with run.open_video(VIDEO_CAMERA, VIDEO_FPS) as video:
                     for step in range(n_steps):
                         q_des, qd_des, active[step] = scene.sweep_reference(joint_names, ranges, t[step])
-                        cmd = mit.MitCommand(joint_names, q_des, qd_des, kp, kd, tau_ff)
                         q, qd = (np.asarray(values, dtype=np.float64) for values in platform.joint_state(loaded))
-                        tau = mit.mit_torque(cmd, q, qd, tau_limit)
                         series["q_des"][step], series["q"][step], series["qd"][step] = q_des, q, qd
-                        series["tau_command"][step] = tau
-                        platform.set_command(loaded, q_des, qd_des, tau_ff)
+                        platform.set_mit_command(loaded, q_des, qd_des, tau_ff)
                         platform.step(loaded)
-                        series["tau_applied"][step] = platform.applied_effort(loaded)
+                        series["actuator_force"][step] = platform.applied_effort(loaded)
                         # Only a step makes a pose visible (docs/platforms.md), so frame 0 follows step 0.
                         if step == 0 or (step + 1) % frame_steps == 0:
                             video.append(
@@ -279,7 +282,7 @@ def main(argv: list[str]) -> None:
                     video_path = video.path
 
                 error = series["q_des"] - series["q"]
-                saturated = np.abs(series["tau_command"]) >= tau_limit
+                saturated = np.abs(series["actuator_force"]) >= tau_limit
                 rows = scene.sweep_joint_table(joint_names, description, effective, active, series["q"], error,
                                                saturated)
                 flagged = scene.sweep_flags(rows)
@@ -292,21 +295,16 @@ def main(argv: list[str]) -> None:
                     "max_abs_rad": None, "rms_rad": None, "joints": {}, "figure": None,
                     "threshold_formula": PARITY_THRESHOLD_FORMULA,
                     "threshold_status": "threshold not configured",
-                    "threshold_source": None,
                     "reference": {"trajectory_csv": None, "label": None},
-                    "note": "pass --reference-trajectory <csv written by this script's own results.proprioception.csv "
-                            "schema from another run> to populate per-joint observed max_abs_rad/rms_rad",
                 }
                 if q_reference is not None:
                     reference_label = Path(args.reference_trajectory).stem
                     parity.update(parity_results(joint_names, series["q"], q_reference))
                     parity["reference"] = {"trajectory_csv": str(Path(args.reference_trajectory).resolve()),
                                            "label": reference_label}
-                    parity["note"] = None
                     fig = comparison_figure(joint_names, t, series["q"], q_reference, reference_label)
                     parity["figure"] = str(run.save_figure("parity", fig).resolve())
-                    parity["threshold_status"], parity["threshold_source"] = apply_parity_thresholds(
-                        parity["joints"], PARITY_THRESHOLDS, PARITY_THRESHOLDS_SOURCE)
+                    parity["threshold_status"] = apply_parity_thresholds(parity["joints"], PARITY_THRESHOLDS)
                     print(f"parity vs {reference_label}: max abs diff {parity['max_abs_rad']:.4f} rad, "
                           f"max RMS diff {parity['rms_rad']:.4f} rad ({parity['threshold_status']})")
 
@@ -319,7 +317,7 @@ def main(argv: list[str]) -> None:
                         "duration_s": n_steps * timestep,
                         "steps": n_steps,
                         "error_definition": "q_des(t) - q(t), sampled before each physics step",
-                        "saturation_definition": "|tau_command| >= tau_limit",
+                        "saturation_definition": "|actuator_force| >= tau_limit",
                         "active_window": "the sweep window of the joint's group (see reference.windows); run = the whole "
                                          "sweep, including holding open while other windows move",
                         "error_flag_rad": scene.SWEEP_ERROR_FLAG_RAD,
@@ -332,9 +330,7 @@ def main(argv: list[str]) -> None:
                         "units": {"t_s": "s", **scene.SWEEP_SERIES_UNITS},
                         "sample_period_s": timestep,
                         "q_qd": "articulation joint_pos / joint_vel, sampled before each physics step",
-                        "tau_command": "MIT torque reference computed from the pre-step state for recording; the integrated "
-                                       "actuator applies the same law internally",
-                        "tau_applied": TAU_APPLIED,
+                        "actuator_force": ACTUATOR_FORCE,
                     },
                     "parity": parity,
                     "figure": str(figure_path),
@@ -363,11 +359,11 @@ def main(argv: list[str]) -> None:
 
                 def frame(t: float) -> None:
                     q_des, qd_des, _ = scene.sweep_reference(joint_names, ranges, t)
-                    platform.set_command(loaded, q_des, qd_des, tau_ff)
+                    platform.set_mit_command(loaded, q_des, qd_des, tau_ff)
                     platform.step(loaded)
 
                 scene.run_live(display, timestep, frame)
-        except (assets.AssetError, profiles.ProfileError, mit.MitStabilityError, records.RecordError,
+        except (assets.AssetError, profiles.ProfileError, gains.GainStabilityError, records.RecordError,
                 scene.JointTableError, ReferenceTrajectoryError, conventions.ViewerError, FileExistsError) as exc:
             # launch_simulation prints a full traceback for anything but SystemExit; exiting keeps the one-line error.
             print(f"error: {exc}", file=sys.stderr)
@@ -379,7 +375,7 @@ def main(argv: list[str]) -> None:
 if __name__ == "__main__":
     try:
         main(sys.argv)
-    except (assets.AssetError, profiles.ProfileError, mit.MitStabilityError, records.RecordError,
+    except (assets.AssetError, profiles.ProfileError, gains.GainStabilityError, records.RecordError,
             scene.JointTableError, ReferenceTrajectoryError, conventions.ViewerError, FileExistsError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.stdout.flush()

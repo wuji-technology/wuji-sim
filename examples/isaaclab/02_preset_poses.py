@@ -14,7 +14,7 @@ DEMO = "02_preset_poses"
 RENDERING = "Isaac Lab physics / Isaac Sim RTX camera rendering"
 IMAGE_WIDTH = 640
 IMAGE_HEIGHT = 480
-FOVY_DEG = 45.0  # matches wuji_sim.scene's MuJoCo camera fovy
+FOVY_DEG = 45.0
 LIVE_HOLD_S = 1.5
 
 
@@ -89,7 +89,7 @@ def main(argv: list[str]) -> None:
                     q = pose_q(pose)
                     platform.set_joint_state(loaded, q, zeros)
                     # RTX reads poses from Fabric, which only a physics step flushes to Hydra; target q keeps the pose.
-                    platform.set_command(loaded, q, zeros, zeros)
+                    platform.set_position_target(loaded, q)
                     q_before_step, _ = platform.joint_state(loaded)
                     platform.step(loaded)
                     q_after_step, _ = platform.joint_state(loaded)
@@ -140,7 +140,7 @@ def main(argv: list[str]) -> None:
                     pose = scene.POSES[int(t // LIVE_HOLD_S) % len(scene.POSES)]
                     q = pose_q(pose)
                     platform.set_joint_state(loaded, q, zeros)
-                    platform.set_command(loaded, q, zeros, zeros)
+                    platform.set_position_target(loaded, q)
                     platform.step(loaded)
 
                 scene.run_live(display, loaded.dt, frame)

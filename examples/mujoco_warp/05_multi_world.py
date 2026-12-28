@@ -7,7 +7,8 @@ import mujoco
 import mujoco_warp as mjw
 import numpy as np
 
-from wuji_sim import assets, conventions, framing, mit, profiles, records, scene
+from wuji_sim import assets, conventions, framing, gains, profiles, records, scene
+from wuji_sim.platforms import mujoco as mujoco_platform
 from wuji_sim.platforms import mujoco_warp as platform
 
 DEMO = "05_multi_world"
@@ -15,7 +16,7 @@ VIDEO_FPS = 25
 VIDEO_CAMERA = scene.PREVIEW_CAMERA
 COMPARISON_CAMERA = "front"
 RENDERING = "Warp physics / MuJoCo rendering"
-CONTROL_LAW = "tau = clip(kp*(q_des-q) + kd*(qd_des-qd) + tau_ff, -tau_limit, tau_limit)"
+CONTROL_LAW = "tau = clip(kp*(clip(q_des, q_min, q_max) - q) + kd*(qd_des - qd) + tau_ff, -tau_limit, tau_limit)"
 REFERENCE = (
     f"wuji_sim.scene.parallel_reference: world w starts on POSES[w mod {len(scene.POSES)}] and from there cycles "
     f"through TRACKING_SEQUENCE {list(scene.TRACKING_SEQUENCE)} closed on itself, min-jerk to the next pose in "
@@ -33,24 +34,16 @@ def steps_per_frame(timestep: float) -> int:
 
 
 def held_pose(world: int, segment: int) -> str:
-    # Mirrors scene.parallel_reference: world w starts at POSES[w mod 4]'s first slot in TRACKING_SEQUENCE.
+    # Keep in step with scene.parallel_reference: world w starts at POSES[w mod 4]'s first slot in TRACKING_SEQUENCE.
     sequence = scene.TRACKING_SEQUENCE
     start = sequence.index(scene.POSES[world % len(scene.POSES)])
     return sequence[(start + segment + 1) % len(sequence)]
 
 
-def mit_command(joint_names: tuple[str, ...], nworld: int, t: float, gains: dict) -> mit.MitCommand:
-    references = [scene.parallel_reference(joint_names, world, t) for world in range(nworld)]
-    return mit.MitCommand(
-        joint_names, np.stack([q for q, _ in references]), np.stack([qd for _, qd in references]), **gains
-    )
-
-
-def upload(buffers: platform.MitBuffers, cmd: mit.MitCommand, nworld: int) -> None:
-    shape = (nworld, len(cmd.joint_names))
-    for name in platform.MIT_FIELDS:
-        value = np.broadcast_to(getattr(cmd, name), shape)
-        getattr(buffers, name).assign(np.ascontiguousarray(value, dtype=np.float32))
+def write_targets(loaded: platform.Loaded, tau_ff: np.ndarray, t: float) -> None:
+    references = [scene.parallel_reference(loaded.joint_names, world, t) for world in range(loaded.nworld)]
+    platform.set_mit_command(loaded, np.stack([q for q, _ in references]), np.stack([qd for _, qd in references]),
+                             tau_ff)
 
 
 def main(argv: list[str]) -> None:
@@ -85,15 +78,15 @@ def main(argv: list[str]) -> None:
     frame_steps = steps_per_frame(timestep)
     poses = [scene.POSES[w % len(scene.POSES)] for w in range(args.nworld)]
     n = len(joint_names)
-    gains = {"kp": np.full(n, scene.DEMO_KP), "kd": np.full(n, scene.DEMO_KD), "tau_ff": np.zeros(n)}
-    stability = platform.mit_stability(loaded, gains["kp"], gains["kd"])
-    platform.set_mit_gains(loaded, gains["kp"], gains["kd"])
+    demo_gains = {"kp": np.full(n, scene.DEMO_KP), "kd": np.full(n, scene.DEMO_KD)}
+    tau_ff = np.zeros(n)
+    stability = platform.check_gain_stability(loaded, demo_gains["kp"], demo_gains["kd"])
+    platform.set_gains(loaded, demo_gains["kp"], demo_gains["kd"])
     print(
-        f"MIT stability ({stability['control_path']}): max ratio {stability['max_ratio']:.3f} "
+        f"gain stability: max kp*dt^2/I {stability['max_ratio']:.3f} "
         f"at {stability['max_joint']} (dt {timestep:g} s, limit {stability['limit']:g})"
     )
     qpos_adr, act_ids = list(loaded.qpos_adr), list(loaded.actuator_ids)
-    buffers = platform.mit_buffers(loaded)
 
     qpos = loaded.d.qpos.numpy()
     qpos[:, qpos_adr] = np.stack([scene.parallel_reference(joint_names, w, 0.0)[0] for w in range(args.nworld)])
@@ -128,8 +121,7 @@ def main(argv: list[str]) -> None:
             ):
                 video.append(preview_frame())
                 for k in range(steps):
-                    upload(buffers, mit_command(joint_names, args.nworld, k * timestep, gains), args.nworld)
-                    platform.apply_mit(loaded, buffers)
+                    write_targets(loaded, tau_ff, k * timestep)
                     mjw.step(loaded.m, loaded.d)
                     platform.check_capacity(loaded, peak)
                     warp_q[k + 1] = loaded.d.qpos.numpy()[:, qpos_adr]
@@ -147,8 +139,8 @@ def main(argv: list[str]) -> None:
                 cpu_q = np.empty((steps + 1, n))
                 cpu_q[0] = cpu.qpos[qpos_adr]
                 for k in range(steps):
-                    q_des, qd_des = scene.parallel_reference(joint_names, w, k * timestep)
-                    cpu.ctrl[act_ids] = gains["kp"] * q_des + gains["kd"] * qd_des + gains["tau_ff"]
+                    q, qd = scene.parallel_reference(joint_names, w, k * timestep)
+                    mujoco_platform.set_mit_command(loaded, q, qd, tau_ff, data=cpu)
                     mujoco.mj_step(model, cpu)
                     cpu_q[k + 1] = cpu.qpos[qpos_adr]
                 mujoco.mj_forward(model, cpu)
@@ -196,12 +188,19 @@ def main(argv: list[str]) -> None:
             "steps": steps,
             "control": {
                 "law": CONTROL_LAW,
-                "warp": "wuji_sim.platforms.mujoco_warp.mit_ctrl_kernel on the GPU (float32), all worlds in one launch",
-                "mujoco": "MuJoCo general actuators with affine kp/kd bias (float64), one world at a time",
+                "command": "set_mit_command",
+                "warp": "the hand model's position actuators in MuJoCo Warp on the GPU (float32), all worlds in one "
+                        "step; before each physics step the host calls set_mit_command with every world's q_des and "
+                        "qd_des, which writes ctrl = q_des and kd*qd_des + tau_ff into the actuators' bias constant "
+                        "term",
+                "mujoco": "the hand model's position actuators in MuJoCo (float64), one world at a time; "
+                          "wuji_sim.platforms.mujoco.set_mit_command(..., data=...) writes ctrl = q_des and "
+                          "kd*qd_des + tau_ff into the actuators' bias constant term",
                 "kp": scene.DEMO_KP,
                 "kd": scene.DEMO_KD,
                 "tau_ff": 0.0,
-                "units": {"kp": "N*m/rad", "kd": "N*m*s/rad", "tau_ff": "N*m", "tau_limit": "N*m", "period": "s"},
+                "units": {"kp": "N*m/rad", "kd": "N*m*s/rad", "tau_ff": "N*m", "qd_des": "rad/s", "tau_limit": "N*m",
+                          "period": "s"},
                 "period_s": timestep,
                 "updates_per_physics_step": 1,
                 "joint_order": list(joint_names),
@@ -246,15 +245,14 @@ def main(argv: list[str]) -> None:
         print("artifacts: 0")
 
         option = mujoco.MjvOption()
-        # Same visual-only groups as scene.Display.
+        # Keep in step with scene.Display's visual-only groups.
         option.geomgroup[2] = 0
         option.sitegroup[:] = 0
 
         peak = {}
 
         def frame(t: float) -> None:
-            upload(buffers, mit_command(joint_names, args.nworld, t, gains), args.nworld)
-            platform.apply_mit(loaded, buffers)
+            write_targets(loaded, tau_ff, t)
             mjw.step(loaded.m, loaded.d)
             platform.check_capacity(loaded, peak)
             display.user_scn.ngeom = 0
@@ -270,7 +268,7 @@ if __name__ == "__main__":
     except (
         assets.AssetError,
         profiles.ProfileError,
-        mit.MitStabilityError,
+        gains.GainStabilityError,
         records.RecordError,
         conventions.ViewerError,
         FileExistsError,

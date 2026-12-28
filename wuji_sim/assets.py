@@ -59,7 +59,7 @@ class ResolvedAsset:
         return ["assets modified"] if self.status == "assets-modified" else []
 
     def describe(self) -> str:
-        return ", ".join([f"Wuji Hand 2 {self.hand}", f"hand model {self.expected_version}", *self.labels])
+        return ", ".join([f"WUJI Hand 2 {self.hand}", f"hand model {self.expected_version}", *self.labels])
 
     def to_record(self) -> dict:
         record = dataclasses.asdict(self)

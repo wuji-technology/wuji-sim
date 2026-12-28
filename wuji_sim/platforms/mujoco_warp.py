@@ -8,6 +8,7 @@ from pathlib import Path
 
 import mujoco
 import mujoco_warp as mjw
+import numpy as np
 import warp as wp
 
 from wuji_sim import profiles
@@ -37,7 +38,6 @@ AUDITED_MODEL_FIELDS = (
 )
 # The device model stores float32; a relative difference below this is representation, not a backend change.
 AUDIT_REL_TOL = 1e-6
-MIT_FIELDS = ("q_des", "qd_des", "tau_ff")
 SCHEMA = profiles.Schema(
     platform=PLATFORM,
     groups={**_mjcf.PROFILE_GROUPS, "capacity": CAPACITY_FIELDS},
@@ -66,6 +66,9 @@ def _backend_option(m: mjw.Model) -> dict:
         "iterations": int(m.opt.iterations),
         "tolerance": float(m.opt.tolerance.numpy()[0]),
         "ls_iterations": int(m.opt.ls_iterations),
+        "cone": _mjcf.enum_name(_mjcf.CONES, m.opt.cone),
+        # MuJoCo Warp stores impratio as its inverse square root.
+        "impratio": 1.0 / float(m.opt.impratio_invsqrt.numpy()[0]) ** 2,
         "jacobian": "sparse" if m.is_sparse else "dense",
     }
 
@@ -109,20 +112,16 @@ def audit_backend(mjm: mujoco.MjModel, m: mjw.Model) -> tuple[list[dict], list[s
     return imposed, checked
 
 
-@dataclass
-class MitIndex:
-    qpos_adr: wp.array
-    dof_adr: wp.array
-    act_id: wp.array
-    tau_limit: wp.array
-
-
 @dataclass(kw_only=True)
 class Loaded(_mjcf.Loaded):
     m: mjw.Model
     d: mjw.Data
     nworld: int
-    mit_index: MitIndex
+    # Host mirrors of d.ctrl (nworld, nu) and the per-world m.actuator_biasprm (nworld, nu, 10), float32.
+    ctrl_host: object
+    biasprm_host: object
+    # Separate from host_mit_active: a CPU replay on loaded.model must not decide when the device bias is cleared.
+    device_mit_active: bool = False
 
 
 def load(
@@ -155,7 +154,7 @@ def load(
         group, name = entry["parameter"].split(".", 1)
         if group == "capacity":
             capacity[name] = entry["value"]
-    m = mjw.put_model(model)
+    m = mjw.put_model(model, batch_sizes={"actuator_biasprm": nworld})
     d = mjw.put_data(model, build.data, nworld=nworld, nconmax=capacity["nconmax"], njmax=capacity["njmax"])
     imposed, checked = audit_backend(model, m)
 
@@ -188,38 +187,76 @@ def load(
         "precision": d.qpos.dtype.__name__,
         "device": str(d.qpos.device),
     }
-    device = d.ctrl.device
     return Loaded(
         **build.loaded_fields(),
         report=report,
         m=m,
         d=d,
         nworld=nworld,
-        mit_index=MitIndex(
-            qpos_adr=wp.array(list(build.qpos_adr), dtype=int, device=device),
-            dof_adr=wp.array(list(build.dof_adr), dtype=int, device=device),
-            act_id=wp.array(list(build.actuator_ids), dtype=int, device=device),
-            tau_limit=wp.array(list(build.tau_limit), dtype=float, device=device),
-        ),
+        ctrl_host=wp.zeros((nworld, model.nu), dtype=wp.float32, device="cpu").numpy(),
+        biasprm_host=m.actuator_biasprm.numpy(),
     )
 
 
-def mit_stability(loaded: Loaded, kp: Sequence[float], kd: Sequence[float]) -> dict:
-    return _mjcf.mit_stability(loaded, kp, kd)
+def check_gain_stability(loaded: Loaded, kp: Sequence[float], kd: Sequence[float]) -> dict:
+    return _mjcf.check_gain_stability(loaded, kp, kd)
 
 
-def set_mit_gains(loaded: Loaded, kp: Sequence[float], kd: Sequence[float]) -> None:
+def set_gains(loaded: Loaded, kp: Sequence[float], kd: Sequence[float]) -> None:
     # The host model gets the same gains, so CPU MuJoCo replays on loaded.model use the Warp worlds' controller.
     kp, kd = _mjcf.set_host_gains(loaded, kp, kd)
-    biasprm = loaded.m.actuator_biasprm.numpy()
-    for world in range(len(biasprm)):
-        for actuator_id, gain_kp, gain_kd in zip(loaded.actuator_ids, kp, kd):
-            biasprm[world, actuator_id, 1] = -gain_kp
-            biasprm[world, actuator_id, 2] = -gain_kd
-    wp.copy(
-        loaded.m.actuator_biasprm,
-        wp.array(biasprm, dtype=loaded.m.actuator_biasprm.dtype, device=loaded.m.actuator_biasprm.device),
-    )
+    gainprm = loaded.m.actuator_gainprm
+    gain, bias = gainprm.numpy(), loaded.biasprm_host
+    for actuator_id, gain_kp, gain_kd in zip(loaded.actuator_ids, kp, kd):
+        gain[:, actuator_id, 0] = gain_kp
+        bias[:, actuator_id, 1] = -gain_kp
+        bias[:, actuator_id, 2] = -gain_kd
+    wp.copy(gainprm, wp.array(gain, dtype=gainprm.dtype, device=gainprm.device))
+    loaded.m.actuator_biasprm.assign(bias)
+
+
+def _world_values(loaded: Loaded, name: str, values):
+    """`values` as a host array of shape (n,) (every world) or (nworld, n)."""
+    if not hasattr(values, "shape"):
+        values = wp.array(values, dtype=wp.float32, device="cpu").numpy()
+    n = len(loaded.joint_names)
+    if tuple(values.shape) not in ((n,), (loaded.nworld, n)):
+        raise ValueError(
+            f"{name} must have shape ({n},) or ({loaded.nworld}, {n}) for joints {loaded.joint_names}, "
+            f"got {tuple(values.shape)}"
+        )
+    return values
+
+
+def set_position_target(loaded: Loaded, q_des) -> None:
+    """Joint targets of shape (n,) for every world or (nworld, n); clears a MIT feedforward left by set_mit_command."""
+    q_des = _world_values(loaded, "q_des", q_des)
+    if not bool(np.isfinite(q_des).all()):
+        raise ValueError("q_des must be finite")
+    act_ids = list(loaded.actuator_ids)
+    loaded.ctrl_host[:, act_ids] = q_des
+    if loaded.device_mit_active:
+        loaded.biasprm_host[:, act_ids, 0] = 0.0
+        loaded.m.actuator_biasprm.assign(loaded.biasprm_host)
+        loaded.device_mit_active = False
+    loaded.d.ctrl.assign(loaded.ctrl_host)
+
+
+def set_mit_command(loaded: Loaded, q_des, qd_des, tau_ff) -> None:
+    """Drive tau = clip(kp*(clip(q_des) - q) + kd*(qd_des - qd) + tau_ff, +-tau_limit) in every world; each argument
+    has shape (n,) for every world or (nworld, n). kd*qd_des + tau_ff goes into each world's actuator biasprm."""
+    q_des = _world_values(loaded, "q_des", q_des)
+    qd_des = _world_values(loaded, "qd_des", qd_des)
+    tau_ff = _world_values(loaded, "tau_ff", tau_ff)
+    for name, values in (("q_des", q_des), ("qd_des", qd_des), ("tau_ff", tau_ff)):
+        if not bool(np.isfinite(values).all()):
+            raise ValueError(f"{name} must be finite")
+    loaded.ctrl_host[:, list(loaded.actuator_ids)] = q_des
+    for j, (actuator_id, gain_kd) in enumerate(zip(loaded.actuator_ids, loaded.kd)):
+        loaded.biasprm_host[:, actuator_id, 0] = gain_kd * qd_des[..., j] + tau_ff[..., j]
+    loaded.m.actuator_biasprm.assign(loaded.biasprm_host)
+    loaded.d.ctrl.assign(loaded.ctrl_host)
+    loaded.device_mit_active = True
 
 
 def _counters(d: mjw.Data) -> tuple[dict, list[int], list[int]]:
@@ -304,65 +341,3 @@ def add_world_geoms(loaded: Loaded, world_id: int, offset: Sequence[float], opti
         for axis in range(3):
             geom.pos[axis] += offset[axis]
         i += 1
-
-
-@wp.kernel
-def mit_ctrl_kernel(
-    qpos: wp.array2d(dtype=float),
-    qvel: wp.array2d(dtype=float),
-    qpos_adr: wp.array(dtype=int),
-    dof_adr: wp.array(dtype=int),
-    act_id: wp.array(dtype=int),
-    tau_limit: wp.array(dtype=float),
-    actuator_biasprm: wp.array2d(dtype=wp.types.vector(length=mujoco.mjNBIAS, dtype=float)),
-    q_des: wp.array2d(dtype=float),
-    qd_des: wp.array2d(dtype=float),
-    tau_ff: wp.array2d(dtype=float),
-    ctrl: wp.array2d(dtype=float),
-):
-    w, j = wp.tid()
-    # Gains come from the actuator bias so the command and the bias term -kp*q - kd*qd always share them; the row
-    # index is MuJoCo Warp's rule for a model field shared by all worlds or batched per world.
-    bias = actuator_biasprm[w % actuator_biasprm.shape[0], act_id[j]]
-    kp = -bias[1]
-    kd = -bias[2]
-    command = kp * q_des[w, j] + kd * qd_des[w, j] + tau_ff[w, j]
-    ctrl[w, act_id[j]] = command
-
-
-# Slots make assigning a non-field such as `buffers.kp` fail: the MIT gains come only from set_mit_gains.
-@dataclass(slots=True)
-class MitBuffers:
-    q_des: wp.array
-    qd_des: wp.array
-    tau_ff: wp.array
-
-
-def mit_buffers(loaded: Loaded) -> MitBuffers:
-    shape = (loaded.nworld, len(loaded.joint_names))
-    return MitBuffers(**{name: wp.zeros(shape, dtype=float, device=loaded.d.ctrl.device) for name in MIT_FIELDS})
-
-
-def apply_mit(loaded: Loaded, buffers: MitBuffers) -> None:
-    shape = (loaded.nworld, len(loaded.joint_names))
-    for name in MIT_FIELDS:
-        got = tuple(getattr(buffers, name).shape)
-        if got != shape:
-            raise ValueError(f"MitBuffers.{name} has shape {got}; expected (nworld, joints) = {shape}")
-    index = loaded.mit_index
-    wp.launch(
-        mit_ctrl_kernel,
-        dim=shape,
-        inputs=[
-            loaded.d.qpos,
-            loaded.d.qvel,
-            index.qpos_adr,
-            index.dof_adr,
-            index.act_id,
-            index.tau_limit,
-            loaded.m.actuator_biasprm,
-            *(getattr(buffers, name) for name in MIT_FIELDS),
-        ],
-        outputs=[loaded.d.ctrl],
-        device=loaded.d.ctrl.device,
-    )

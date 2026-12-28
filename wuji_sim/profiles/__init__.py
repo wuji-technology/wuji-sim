@@ -9,7 +9,7 @@ from pathlib import Path
 from wuji_sim import assets
 
 MODEL_OVERRIDES_PATH = Path(__file__).resolve().parent.parent / "model_overrides.toml"
-MODEL_OVERRIDE_UNITS = {"joint_armature": "kg*m^2", "joint_torque_limit": "N*m"}
+MODEL_OVERRIDE_UNITS = {"joint_torque_limit": "N*m"}
 PARAM_REQUIRED_KEYS = ("value", "unit")
 PARAM_KEYS = frozenset({*PARAM_REQUIRED_KEYS, "source"})
 OVERRIDE_KEYS = frozenset({"value", "reason"})
@@ -217,10 +217,8 @@ def load_model_overrides(path: Path, expected_version: str | None) -> dict:
             if entry["unit"] != unit:
                 raise ProfileError(f"{where}: {group}.{name} unit must be {unit!r}, got {entry['unit']!r}")
             value = entry["value"]
-            valid = is_number(value) and (value >= 0 if group == "joint_armature" else value > 0)
-            if not valid:
-                requirement = "non-negative" if group == "joint_armature" else "positive"
-                raise ProfileError(f"{where}: {group}.{name} value must be {requirement}")
+            if not is_number(value) or value <= 0:
+                raise ProfileError(f"{where}: {group}.{name} value must be positive")
             values[name] = {"value": float(value), "unit": unit}
         groups[group] = {"source": table["source"], "values": values}
     return {"groups": groups}

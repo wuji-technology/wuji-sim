@@ -10,9 +10,10 @@ import mujoco
 import numpy as np
 
 from validation import common
-from wuji_sim import assets, conventions, framing, mit, profiles, scene, scene_isaaclab
+from wuji_sim import assets, conventions, framing, gains, profiles, scene, scene_isaaclab
 
 CHECK = "self_collision"
+SIMULATORS = ("mujoco", "mujoco_warp", "isaaclab", "motrixsim")
 VIEW_KIND = "tracking"
 FINGERS = ("thumb", "index_finger", "middle_finger", "ring_finger", "pinky")
 PALM = "palm"
@@ -25,6 +26,8 @@ MUJOCO_RULES = ("explicit_pair", "no_collision_shape", "same_weld", "weld_parent
 WARP_RULES = ("warp_filtered", "unsupported_type_pair", "warp_supported")
 ISAAC_RULES = ("no_collider", "self_collision_disabled", "joint_adjacent", "filtered_pair", "collision_group",
                "collidable")
+MOTRIXSIM_RULES = ("explicit_pair", "no_collision_shape", "same_link", "ignored_pair", "link_parent_child",
+                   "collision_mask", "collidable")
 COLLIDABLE_RULES = frozenset({"explicit_pair", "collidable", "warp_supported"})
 ISAAC_RULE_SOURCES = {
     "joint_adjacent": (
@@ -49,7 +52,23 @@ ISAAC_RULE_SOURCES = {
     ),
 }
 
-PUSH_KP = 5.0  # N*m/rad
+MOTRIXSIM_RULE_SOURCES = {
+    "explicit_pair": "SceneModel.low.explicit_contact_pairs: the collider pairs MotrixSim accepted for an MJCF <pair>",
+    "same_link": "SceneModel.low.link_low_maps: MotrixSim merges welded bodies into one simulated link, and the "
+                 "colliders of one simulated link never collide with each other",
+    "ignored_pair": "SceneModel.low.pairs_to_ignore: collider pairs MotrixSim never collides (the MJCF <exclude> "
+                    "elements); a link pair is ignored when every pair of their colliders is",
+    "link_parent_child": (
+        "measured on MotrixSim 1.0.0, not documented: a simulated link never collides with its parent "
+        "(SceneModel.low.link_parent_indices) unless the parent is a root link, as MuJoCo's filterparent leaves "
+        "bodies welded to the world; the rules were checked against the contacts MotrixSim finds between "
+        "overlapping bodies"
+    ),
+    "collision_mask": "Collider.mask (group from the MJCF contype, collide_with from conaffinity): two colliders "
+                      "collide when group & collide_with is nonzero in either direction, as in MuJoCo",
+}
+
+PUSH_KP = 4.0  # N*m/rad, keeps kp*dt^2/I below 4 for the v2026.12.21 pinky DIP at 5 ms.
 PUSH_KD = 0.05  # N*m*s/rad
 PUSH_MOVE_S = 1.0
 PUSH_HOLD_S = 1.0
@@ -78,25 +97,11 @@ def fingertip_pairs(finger: str, palm_links: Mapping[str, tuple[str, ...]]) -> t
     return tuple((tip, link) for tip in (f"{finger}_distal", f"{finger}_tip_sensor_frame") for link in palm_links[tip])
 
 
-# The palm links each fingertip collides with in the hand's description MJCF (nearest palm covers are excluded).
+# The v2026.12.21 glove filters hardware-to-cover pairs on both hands.
 FINGERTIP_PALM_LINKS = {
-    "thumb_distal": ("adductor_pollicis_cover", "hypothenar_cover", "midpalm_cover", "mount", "thenar_cover", "wrist"),
-    "thumb_tip_sensor_frame": ("adductor_pollicis_cover", "hypothenar_cover", "mount", "palm_index_cover",
-                               "thenar_cover", "wrist"),
-    "index_finger_distal": ("adductor_pollicis_cover", "hypothenar_cover", "mount", "palm_ring_cover", "wrist"),
-    "index_finger_tip_sensor_frame": ("adductor_pollicis_cover", "hypothenar_cover", "mount", "palm_ring_cover",
-                                      "wrist"),
-    "middle_finger_distal": ("adductor_pollicis_cover", "mount", "palm_index_cover", "thenar_cover", "wrist"),
-    "middle_finger_tip_sensor_frame": ("adductor_pollicis_cover", "hypothenar_cover", "mount", "palm_index_cover",
-                                       "thenar_cover", "wrist"),
-    "ring_finger_distal": ("adductor_pollicis_cover", "mount", "palm_index_cover", "palm_middle_cover",
-                           "thenar_cover", "wrist"),
-    "ring_finger_tip_sensor_frame": ("adductor_pollicis_cover", "mount", "palm_index_cover", "palm_middle_cover",
-                                     "thenar_cover", "wrist"),
-    "pinky_distal": ("adductor_pollicis_cover", "midpalm_cover", "mount", "palm_index_cover", "palm_middle_cover",
-                     "palm_ring_cover", "thenar_cover", "wrist"),
-    "pinky_tip_sensor_frame": ("adductor_pollicis_cover", "midpalm_cover", "mount", "palm_index_cover",
-                               "palm_middle_cover", "palm_ring_cover", "thenar_cover", "wrist"),
+    f"{finger}_{part}": ("mount", "wrist")
+    for finger in FINGERS
+    for part in ("distal", "tip_sensor_frame")
 }
 # One set of values serves both hands (the hand model mirrors the left-hand joint axes).
 FINGERTIP_DIP = {"index_finger": 1.25, "middle_finger": 0.56, "ring_finger": 1.22, "pinky": 1.45}
@@ -260,6 +265,65 @@ def isaac_pair_rules(links: Iterable[str], has_collider: Mapping[str, bool], sel
             rule = "filtered_pair"
         elif key in group_filtered:
             rule = "collision_group"
+        else:
+            rule = "collidable"
+        rules[(a, b)] = (rule in COLLIDABLE_RULES, rule)
+    return rules
+
+
+def motrixsim_collider_links(scene_model) -> list[str]:
+    """The link of every MotrixSim collider, by the geom it belongs to; "world" for a geom on no link."""
+    links: list[str | None] = [None] * len(scene_model.low.colliders)
+    for geom in scene_model.geoms:
+        for collider in scene_model.low.get_collider_indices(geom.index) or ():
+            links[collider] = "world" if geom.link is None else geom.link.name
+    unowned = [index for index, link in enumerate(links) if link is None]
+    if unowned:
+        raise common.ValidationError(f"MotrixSim colliders {unowned} belong to no geom")
+    return links
+
+
+def motrixsim_colliders(scene_model) -> dict[str, list[int]]:
+    """Per link, the colliders with a collision mask (MuJoCo's contype or conaffinity), as collision_geoms."""
+    colliders: dict[str, list[int]] = {}
+    for index, (link, collider) in enumerate(zip(motrixsim_collider_links(scene_model), scene_model.low.colliders)):
+        if collider.mask.group or collider.mask.collide_with:
+            colliders.setdefault(link, []).append(index)
+    return colliders
+
+
+def motrixsim_pair_rules(scene_model, links: Iterable[str]) -> dict[tuple[str, str], tuple[bool, str]]:
+    low = scene_model.low
+    links = sorted(set(links))
+    collider_links = motrixsim_collider_links(scene_model)
+    colliders = motrixsim_colliders(scene_model)
+    masks = [(int(collider.mask.group), int(collider.mask.collide_with)) for collider in low.colliders]
+    ignored = {frozenset((int(a), int(b))) for a, b in low.pairs_to_ignore}
+    # Each entry: (the <pair> descriptor, its force model, the collider pairs MotrixSim accepted for it).
+    explicit = {frozenset((collider_links[a], collider_links[b]))
+                for _, _, accepted in low.explicit_contact_pairs for a, b in accepted}
+    simulated = {name: int(low.link_low_maps[scene_model.get_link_index(name)].index) for name in links}
+    parents = [int(parent) for parent in low.link_parent_indices]
+
+    def parent_child(parent: int, child: int) -> bool:
+        return parents[child] == parent and parents[parent] != -1
+
+    rules = {}
+    for a, b in all_pairs(links):
+        link_a, link_b = simulated[a], simulated[b]
+        if frozenset((a, b)) in explicit:
+            rule = "explicit_pair"
+        elif a not in colliders or b not in colliders:
+            rule = "no_collision_shape"
+        elif link_a == link_b:
+            rule = "same_link"
+        elif all(frozenset((ca, cb)) in ignored for ca in colliders[a] for cb in colliders[b]):
+            rule = "ignored_pair"
+        elif parent_child(link_a, link_b) or parent_child(link_b, link_a):
+            rule = "link_parent_child"
+        elif not any(masks[ca][0] & masks[cb][1] or masks[cb][0] & masks[ca][1]
+                     for ca in colliders[a] for cb in colliders[b]):
+            rule = "collision_mask"
         else:
             rule = "collidable"
         rules[(a, b)] = (rule in COLLIDABLE_RULES, rule)
@@ -687,10 +751,11 @@ def _named_contacts(geom_links: Sequence[str], geom_pairs, distances) -> list[tu
 
 
 class MujocoSim:
-    def __init__(self, loaded):
+    def __init__(self, loaded, platform):
+        self.loaded, self.platform = loaded, platform
         self.model, self.data = loaded.model, loaded.data
         self.qpos_adr, self.dof_adr = list(loaded.qpos_adr), list(loaded.dof_adr)
-        self.actuator_ids = list(loaded.actuator_ids)
+        self.zeros = np.zeros(len(loaded.joint_names))
         self.geom_links = [self.model.body(int(body)).name for body in self.model.geom_bodyid]
 
     def reset(self) -> None:
@@ -701,7 +766,7 @@ class MujocoSim:
         return self.data.qpos[self.qpos_adr].copy(), self.data.qvel[self.dof_adr].copy()
 
     def step(self, q_des: np.ndarray, qd_des: np.ndarray) -> None:
-        self.data.ctrl[self.actuator_ids] = PUSH_KP * q_des + PUSH_KD * qd_des
+        self.platform.set_mit_command(self.loaded, q_des, qd_des, self.zeros)
         mujoco.mj_step(self.model, self.data)
 
     def contacts(self) -> list[tuple[str, str, float]]:
@@ -716,10 +781,8 @@ class WarpSim:
         self.loaded, self.platform, self.mjw = loaded, platform, mjw
         self.qpos_adr, self.dof_adr = list(loaded.qpos_adr), list(loaded.dof_adr)
         self.geom_links = [loaded.model.body(int(body)).name for body in loaded.model.geom_bodyid]
-        self.buffers = platform.mit_buffers(loaded)
+        self.zeros = np.zeros(len(loaded.joint_names))
         self.peak: dict = {}
-        n = len(loaded.joint_names)
-        self.gains = {"kp": np.full(n, PUSH_KP), "kd": np.full(n, PUSH_KD), "tau_ff": np.zeros(n)}
 
     def reset(self) -> None:
         self.mjw.reset_data(self.loaded.m, self.loaded.d)
@@ -729,12 +792,7 @@ class WarpSim:
         return d.qpos.numpy()[self.WORLD, self.qpos_adr], d.qvel.numpy()[self.WORLD, self.dof_adr]
 
     def step(self, q_des: np.ndarray, qd_des: np.ndarray) -> None:
-        cmd = mit.MitCommand(self.loaded.joint_names, q_des, qd_des, **self.gains)
-        shape = (self.loaded.nworld, len(cmd.joint_names))
-        for name in self.platform.MIT_FIELDS:
-            value = np.broadcast_to(getattr(cmd, name), shape)
-            getattr(self.buffers, name).assign(np.ascontiguousarray(value, dtype=np.float32))
-        self.platform.apply_mit(self.loaded, self.buffers)
+        self.platform.set_mit_command(self.loaded, q_des, qd_des, self.zeros)
         self.mjw.step(self.loaded.m, self.loaded.d)
         self.platform.check_capacity(self.loaded, self.peak)
 
@@ -752,18 +810,41 @@ class IsaacSim:
 
     def reset(self) -> None:
         self.platform.set_joint_state(self.loaded, self.zeros, self.zeros)
-        self.platform.set_command(self.loaded, self.zeros, self.zeros, self.zeros)
+        self.platform.set_position_target(self.loaded, self.zeros)
 
     def state(self) -> tuple[np.ndarray, np.ndarray]:
         q, qd = self.platform.joint_state(self.loaded)
         return np.asarray(q, dtype=np.float64), np.asarray(qd, dtype=np.float64)
 
     def step(self, q_des: np.ndarray, qd_des: np.ndarray) -> None:
-        self.platform.set_command(self.loaded, q_des, qd_des, self.zeros)
+        self.platform.set_mit_command(self.loaded, q_des, qd_des, self.zeros)
         self.platform.step(self.loaded)
 
     def contacts(self) -> list[tuple[str, str, float]]:
         return self.reader.read(self.loaded.dt)
+
+
+class MotrixSimSim:
+    def __init__(self, loaded, platform, collider_links: Sequence[str]):
+        self.loaded, self.platform, self.collider_links = loaded, platform, collider_links
+        self.zeros = np.zeros(len(loaded.joint_names))
+
+    def reset(self) -> None:
+        self.platform.set_state(self.loaded, self.loaded.model.qpos0)
+
+    def state(self) -> tuple[np.ndarray, np.ndarray]:
+        q, qd = self.platform.joint_state(self.loaded)
+        return np.asarray(q[0], dtype=np.float64), np.asarray(qd[0], dtype=np.float64)
+
+    def step(self, q_des: np.ndarray, qd_des: np.ndarray) -> None:
+        self.platform.set_mit_command(self.loaded, q_des, qd_des, self.zeros)
+        self.platform.step(self.loaded)
+
+    def contacts(self) -> list[tuple[str, str, float]]:
+        # Contacts are read per world. LowContact.depth is a signed distance like MuJoCo's contact dist: negative
+        # while the colliders overlap.
+        return [(self.collider_links[contact.collider_index_a], self.collider_links[contact.collider_index_b],
+                 float(contact.depth)) for contact in self.loaded.scene_data[0].low.get_contacts()]
 
 
 class IsaacStage:
@@ -930,7 +1011,7 @@ class IsaacContacts:
 def push_protocol(stability: Mapping, dt: float, limit_m: float) -> dict:
     return {
         "control": {
-            "law": "tau = clip(kp*(q_des-q) + kd*(qd_des-qd), -tau_limit, tau_limit)",
+            "law": "tau = clip(kp*(clip(q_des, q_min, q_max) - q) + kd*(qd_des - qd) + tau_ff, -tau_limit, tau_limit)",
             "kp": PUSH_KP, "kd": PUSH_KD, "units": {"kp": "N*m/rad", "kd": "N*m*s/rad"},
             "control_period_s": dt, "stability": stability,
         },
@@ -974,18 +1055,22 @@ def push_protocol(stability: Mapping, dt: float, limit_m: float) -> dict:
 def pairs_protocol(simulator: str) -> dict:
     protocol = {
         "links": "hand links with a collision shape (MuJoCo: geom with contype or conaffinity, on any body but "
-                 "world and scene_* bodies; Isaac Lab: UsdPhysics.CollisionAPI prim below the link)",
+                 "world and scene_* bodies; Isaac Lab: UsdPhysics.CollisionAPI prim below the link; MotrixSim: "
+                 "collider with a nonzero collision mask, on the link of its geom)",
         "category": "a link belongs to the finger whose joint body it is welded to in the MuJoCo model, or to the "
                     "palm when it is welded to the world (wrist mount included)",
-        "rules": {"mujoco": list(MUJOCO_RULES), "mujoco_warp": list(WARP_RULES), "isaaclab": list(ISAAC_RULES)},
+        "rules": {"mujoco": list(MUJOCO_RULES), "mujoco_warp": list(WARP_RULES), "isaaclab": list(ISAAC_RULES),
+                  "motrixsim": list(MOTRIXSIM_RULES)},
         "rule_order": "the first rule that applies names the pair; collidable pairs are named explicit_pair or "
-                      "collidable (MuJoCo), warp_supported (MuJoCo Warp) and collidable (Isaac Lab)",
+                      "collidable (MuJoCo and MotrixSim), warp_supported (MuJoCo Warp) and collidable (Isaac Lab)",
         "comparison": "every unordered pair of the links with a collision shape in either simulator; a pair whose "
                       "collidable flag differs is a difference, a pair that either simulator cannot classify is "
                       "unclassified and fails the check",
     }
     if simulator == "isaaclab":
         protocol["rule_source"] = dict(ISAAC_RULE_SOURCES)
+    if simulator == "motrixsim":
+        protocol["rule_source"] = dict(MOTRIXSIM_RULE_SOURCES)
     return protocol
 
 
@@ -1034,8 +1119,8 @@ def finish(record: common.ValidationRecord, asset: assets.ResolvedAsset, thresho
 def set_push_gains(platform, loaded) -> dict:
     n = len(loaded.joint_names)
     kp, kd = np.full(n, PUSH_KP), np.full(n, PUSH_KD)
-    stability = platform.mit_stability(loaded, kp, kd)
-    platform.set_mit_gains(loaded, kp, kd)
+    stability = platform.check_gain_stability(loaded, kp, kd)
+    platform.set_gains(loaded, kp, kd)
     return stability
 
 
@@ -1052,7 +1137,7 @@ def run_mujoco(platform, asset: assets.ResolvedAsset, hand: str, geometry: HandG
     }
     stability = set_push_gains(platform, loaded)
     dt = float(model.opt.timestep)
-    push, series = run_push(MujocoSim(loaded), loaded.joint_names, geometry, dt, limit_m, None)
+    push, series = run_push(MujocoSim(loaded, platform), loaded.joint_names, geometry, dt, limit_m, None)
     return {"pairs": pairs, "comparison": None, "push": push, "series": series, "stability": stability, "dt": dt,
             "extra": {}}
 
@@ -1082,6 +1167,35 @@ def run_warp(platform, asset: assets.ResolvedAsset, hand: str, geometry: HandGeo
         "comparison": compare_pairs(platform.PLATFORM, reference_links, reference_rules, links, rules),
         "push": push, "series": series, "stability": stability, "dt": dt,
         "extra": {"capacity_usage": sim.peak},
+    }
+
+
+def run_motrixsim(platform, asset: assets.ResolvedAsset, hand: str, geometry: HandGeometry, limit_m: float,
+                  reference: Mapping) -> dict:
+    view = framing.view(asset.mjcf, hand, platform.PLATFORM, VIEW_KIND)
+    loaded = platform.load(asset.mjcf, nworld=1, scene=lambda spec: scene.add_scene(spec, hand, view),
+                           description_version=asset.expected_version)
+    scene_model = loaded.scene_model
+    reference_links, reference_rules = reference_pairs(reference["record"])
+    colliders = motrixsim_colliders(scene_model)
+    links = {name: {"category": reference_links.get(name, {}).get("category", UNKNOWN),
+                    "collision_shapes": len(colliders.get(name, []))}
+             for name in scene_model.link_names if name and not name.startswith(SCENE_BODY_PREFIX)}
+    rules = motrixsim_pair_rules(scene_model,
+                                 [name for name in compared_links(reference_links, links) if name in links])
+    categories = {name: entry["category"] for name, entry in reference_links.items()}
+    pairs = pair_values(links, rules, categories)
+    low = scene_model.low
+    pairs["model"] = {"colliders": len(low.colliders), "pairs_to_ignore": len(low.pairs_to_ignore),
+                      "explicit_contact_pairs": len(low.explicit_contact_pairs)}
+    stability = set_push_gains(platform, loaded)
+    dt = float(loaded.model.opt.timestep)
+    sim = MotrixSimSim(loaded, platform, motrixsim_collider_links(scene_model))
+    push, series = run_push(sim, loaded.joint_names, geometry, dt, limit_m, reference_push(reference["record"]))
+    return {
+        "pairs": pairs,
+        "comparison": compare_pairs(platform.PLATFORM, reference_links, reference_rules, links, rules),
+        "push": push, "series": series, "stability": stability, "dt": dt, "extra": {},
     }
 
 
@@ -1116,12 +1230,12 @@ def run_isaac(platform, asset: assets.ResolvedAsset, hand: str, geometry: HandGe
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         description="Compare which hand link pairs can collide with the MuJoCo model, and push fingers into each "
-                    "other and into the palm under MIT control."
+                    "other and into the palm with joint position targets."
     )
-    common.add_cli_args(parser)
+    common.add_cli_args(parser, simulators=SIMULATORS)
     args = common.parse_args(parser, argv[1:])
     platform = importlib.import_module(f"wuji_sim.platforms.{args.simulator}")
-    expected = (*common.EXPECTED_ERRORS, profiles.ProfileError, mit.MitStabilityError)
+    expected = (*common.EXPECTED_ERRORS, profiles.ProfileError, gains.GainStabilityError)
     try:
         thresholds = common.load_thresholds(args.thresholds)
         criteria = push_criteria(thresholds)
@@ -1141,6 +1255,8 @@ def main(argv: list[str]) -> int:
             return run_isaac(platform, asset, args.hand, geometry, limit_m, reference, finish_run, expected)
         if args.simulator == "mujoco_warp":
             return finish_run(run_warp(platform, asset, args.hand, geometry, limit_m, reference))
+        if args.simulator == "motrixsim":
+            return finish_run(run_motrixsim(platform, asset, args.hand, geometry, limit_m, reference))
         return finish_run(run_mujoco(platform, asset, args.hand, geometry, limit_m))
     except Exception as exc:
         return common.report_error(exc, expected)
