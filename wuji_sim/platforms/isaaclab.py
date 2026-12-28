@@ -5,12 +5,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from wuji_sim import conventions, mit, profiles
+from wuji_sim import conventions, gains, profiles
 
 
 PLATFORM = "isaaclab"
 PROFILE_PATH = Path(__file__).resolve().parent.parent / "profiles" / "isaaclab.toml"
-REPLACEMENT_LABEL = "with override: USD joint drives replaced by runtime MIT gains"
+REPLACEMENT_LABEL = "with override: USD joint drives set by set_gains"
 CONTACT_ATTRIBUTES = {
     "default_material_static_friction": "physics:staticFriction",
     "default_material_dynamic_friction": "physics:dynamicFriction",
@@ -21,6 +21,8 @@ SCHEMA = profiles.Schema(
         "option": ("timestep",),
         "contact": tuple(CONTACT_ATTRIBUTES),
         "joint_friction": None,
+        "joint_dynamic_friction": None,
+        "joint_viscous_friction": None,
         "joint_velocity_limit": None,
     },
     rules={
@@ -30,10 +32,12 @@ SCHEMA = profiles.Schema(
             for name in CONTACT_ATTRIBUTES
         },
         ("joint_friction", None): ("a non-negative number", lambda v: profiles.is_number(v) and v >= 0),
+        ("joint_dynamic_friction", None): ("a non-negative number", lambda v: profiles.is_number(v) and v >= 0),
+        ("joint_viscous_friction", None): ("a non-negative number", lambda v: profiles.is_number(v) and v >= 0),
         ("joint_velocity_limit", None): ("a positive number", lambda v: profiles.is_number(v) and v > 0),
     },
 )
-MIT_STABILITY_CRITERION = (
+GAIN_STABILITY_CRITERION = (
     "kp_j*dt^2/I_j < 4 for every integrated actuator joint; I_j is the diagonal of the generalized mass "
     "matrix (armature included) at the initial pose qpos0"
 )
@@ -214,7 +218,13 @@ class Loaded:
     dt: float
     device: str
     report: dict
-    control_path: str = mit.INTEGRATED_CONTROL_PATH
+    joint_pos_limits: object
+    # Drive damping cache for set_mit_command, (num_envs, n) on `device`; kd_safe has 1.0 where kd is 0.
+    kd: object = None
+    kd_safe: object = None
+    zero_kd_columns: tuple[int, ...] = ()
+    # Preallocated (num_envs, n) float32 zeros for the velocity and effort targets.
+    zero_targets: object = None
 
 
 def load(
@@ -273,14 +283,14 @@ def load(
     if both:
         targets = ", ".join(f"{group}.{name}" for group, name in both)
         raise profiles.ProfileError(f"{targets}: overridden both in profile {profile['path']} and in code overrides")
-    for group in ("joint_friction", "joint_velocity_limit"):
+    for group in ("joint_friction", "joint_dynamic_friction", "joint_viscous_friction", "joint_velocity_limit"):
         missing = [name for name in expected_joints if name not in requested[group]]
         if missing:
             raise profiles.ProfileError(f"{group}: no entry for model joint(s) {missing} (profile {profile['path']})")
 
     overrides_document = profiles.load_model_overrides(model_overrides_path, description_version)
     overrides_applied = []
-    override_values = {"joint_armature": {}, "joint_torque_limit": {}}
+    override_values = {"joint_torque_limit": {}}
     for group, table in overrides_document["groups"].items():
         for name, entry in table["values"].items():
             if name not in expected_joints:
@@ -314,17 +324,21 @@ def load(
     for group, values in override_values.items():
         for name, value in values.items():
             original = usd_joints.get(name, {})
-            baseline = original.get("armature" if group == "joint_armature" else "max_force")
+            raw_max_force = original.get("max_force")
+            baseline = 0.0 if raw_max_force is None else float(raw_max_force)
             overrides_applied.append({
                 "kind": "model_override",
                 "parameter": f"{group}.{name}",
-                "baseline": 0.0 if baseline is None else float(baseline),
-                "model_value": value,
+                "baseline": baseline,
+                "model_value": baseline,
                 "value": value,
                 "unit": profiles.MODEL_OVERRIDE_UNITS[group],
                 "source": overrides_document["groups"][group]["source"],
                 "origin": "model_overrides.toml",
             })
+
+    import torch
+    from wuji_hand2_2_description.usd.isaac_collision_groups import configure_isaac_env_collision_groups
 
     from isaaclab import sim as sim_utils
     from isaaclab.actuators import ImplicitActuatorCfg
@@ -349,6 +363,7 @@ def load(
     # One prim is both the PhysX ground and the visible checker floor.
     ground_cfg = AssetBaseCfg(
         prim_path="/World/ground",
+        collision_group=-1,
         spawn=sim_utils.GroundPlaneCfg(size=(10.0, 10.0), visible=True),
         init_state=AssetBaseCfg.InitialStateCfg(pos=(0.0, 0.0, float(floor_z))),
     )
@@ -359,10 +374,9 @@ def load(
         damping=0.0,
         joint_effort_limit={name: tau_values[name] for name in expected_joints},
         joint_velocity_limit={name: float(requested["joint_velocity_limit"][name]) for name in expected_joints},
-        armature={name: override_values["joint_armature"][name] for name in expected_joints},
         friction={name: float(requested["joint_friction"][name]) for name in expected_joints},
-        dynamic_friction=0.0,
-        viscous_friction=0.0,
+        dynamic_friction={name: float(requested["joint_dynamic_friction"][name]) for name in expected_joints},
+        viscous_friction={name: float(requested["joint_viscous_friction"][name]) for name in expected_joints},
     )
     self_collision_enabled = True
 
@@ -376,7 +390,7 @@ def load(
             articulation_props={"/.*": [PhysxArticulationCfg(enabled_self_collisions=self_collision_enabled)]},
         ),
         init_state=ArticulationCfg.InitialStateCfg(pos=(0.0, 0.0, 0.0), rot=tuple(HAND_ROOT_QUAT)),
-        actuators={"mit": actuator_cfg},
+        actuators={"hand": actuator_cfg},
     )
 
     scene_cfg = configclass(
@@ -387,6 +401,15 @@ def load(
     )
     if scene is not None:
         scene.finish(num_envs)
+    # GridCloner inverts the group filter. Preserve the USD hardware/cover policy
+    # and give each collider exactly one group, including the global floor.
+    collision_groups = configure_isaac_env_collision_groups(
+        interactive_scene.stage,
+        physics_scene_path=interactive_scene.physics_scene_path,
+        collision_root_path="/World/collisions",
+        env_paths=interactive_scene.env_prim_paths,
+        global_paths=[ground_cfg.prim_path],
+    )
     sim.reset()
     interactive_scene.reset()
     articulation = interactive_scene["hand"]
@@ -407,6 +430,7 @@ def load(
     stiffness_readback = _tensor_values(data.joint_stiffness.torch, joint_ids)
     damping_readback = _tensor_values(data.joint_damping.torch, joint_ids)
     position_limits = _tensor_matrix_values(data.joint_pos_limits.torch, joint_ids)
+    joint_pos_limits = data.joint_pos_limits.torch[0, list(joint_ids)].to(device=device, dtype=torch.float32)
     mass_matrix = data.mass_matrix.torch
     mass_diagonal = tuple(float(mass_matrix[0, index, index].detach().cpu().item()) for index in joint_ids)
     joint_inertia = tuple(
@@ -429,12 +453,10 @@ def load(
             "max_velocity": velocity_readback[index],
             "tau_limit": tau_readback[index],
             "usd_drive": original,
-            "control_path": mit.INTEGRATED_CONTROL_PATH,
         }
     replacement = {
         "kind": "actuator_replacement",
         "label": REPLACEMENT_LABEL,
-        "control_path": mit.INTEGRATED_CONTROL_PATH,
         "reason": "ImplicitActuator gains are set at runtime so USD-authored drives do not control the hand.",
         "joints": [
             {
@@ -450,12 +472,19 @@ def load(
             for index, name in enumerate(expected_joints)
         ],
     }
+    tau_readback_by_joint = dict(zip(expected_joints, tau_readback, strict=True))
+    tau_override_joints = set(expected_joints) if tau_override is not None else set()
+    for entry in overrides_applied:
+        group, name = entry["parameter"].split(".", 1)
+        if group == "joint_torque_limit" and name in tau_override_joints:
+            entry["superseded"] = True
+            continue
+        entry["effective"] = tau_readback_by_joint[name]
     if tau_override is not None:
         tau_override_entry = {
             "kind": "tau_limit_override",
             "parameter": "tau_limit",
             "label": f"with override: tau_limit ({tau_override['source']})",
-            "control_path": mit.INTEGRATED_CONTROL_PATH,
             "file": tau_override["file"],
             "sha256": tau_override["sha256"],
             "source": tau_override["source"],
@@ -496,10 +525,9 @@ def load(
 
     report = {
         "platform": PLATFORM,
-        "control_path": mit.INTEGRATED_CONTROL_PATH,
         "usd": str(usd),
         "profile": {"platform": profile["platform"], "file": profile["path"], "sha256": profile["sha256"]},
-        "labels": [REPLACEMENT_LABEL, mit.CONTROL_PATH_LABEL]
+        "labels": [REPLACEMENT_LABEL]
         + [f"with override: {entry['parameter']}" for entry in (*applied, *overrides_applied) if not entry.get("superseded")]
         + ([] if tau_override_entry is None else [tau_override_entry["label"]]),
         "overrides": [replacement, *applied, *overrides_applied]
@@ -523,44 +551,63 @@ def load(
             "contact": contact_readback,
         },
         "backend_imposed": [
-            "PhysX maxForce only clamps the implicit PD force; tau_ff must be zero",
+            "PhysX maxForce clamps the implicit PD force",
             "PhysX implicit joint-drive kp is solved implicitly; MuJoCo implicitfast only treats the velocity term implicitly",
+            "tau_ff is folded into the PhysX drive velocity target (qd_des + tau_ff/kd), so the drive's maxForce clamps the total torque",
         ],
         "backend_checked": backend_checked,
         "import_options": {
             "usd": str(usd),
             "fix_root_link": True,
             "self_collision": True,
+            "collision_groups": collision_groups,
             "drive_type": "force",
         },
     }
-    return Loaded(
+    loaded = Loaded(
         sim=sim,
         articulation=articulation,
         joint_names=expected_joints,
         joint_ids=joint_ids,
         tau_limit=tau_readback,
         joint_inertia=joint_inertia,
+        joint_pos_limits=joint_pos_limits,
         dt=float(sim.cfg.dt),
         device=str(device),
         report=report,
+        zero_targets=torch.zeros(
+            (articulation.num_instances, len(joint_ids)), dtype=torch.float32, device=device
+        ),
     )
+    _cache_kd(
+        loaded,
+        data.joint_damping.torch[:, list(joint_ids)].to(device=device, dtype=torch.float32),
+        damping_readback,
+    )
+    return loaded
 
 
-def mit_stability(loaded: Loaded, kp: Sequence[float], kd: Sequence[float]) -> dict:
-    return mit.stability(
+def _cache_kd(loaded: Loaded, kd_tensor, kd_values: Sequence[float]) -> None:
+    import torch
+
+    loaded.kd = kd_tensor
+    loaded.kd_safe = torch.where(kd_tensor == 0.0, torch.ones_like(kd_tensor), kd_tensor)
+    loaded.zero_kd_columns = tuple(index for index, value in enumerate(kd_values) if value == 0.0)
+
+
+def check_gain_stability(loaded: Loaded, kp: Sequence[float], kd: Sequence[float]) -> dict:
+    return gains.stability(
         loaded.joint_names,
         loaded.joint_inertia,
         float(loaded.dt),
         kp,
         kd,
-        control_path=mit.INTEGRATED_CONTROL_PATH,
-        criterion=MIT_STABILITY_CRITERION,
+        criterion=GAIN_STABILITY_CRITERION,
     )
 
 
-def set_mit_gains(loaded: Loaded, kp: Sequence[float], kd: Sequence[float]) -> None:
-    kp, kd = mit.validate_gains(loaded.joint_names, kp, kd)
+def set_gains(loaded: Loaded, kp: Sequence[float], kd: Sequence[float]) -> None:
+    kp, kd = gains.validate_gains(loaded.joint_names, kp, kd)
     import torch
 
     num_envs = loaded.articulation.num_instances
@@ -571,6 +618,7 @@ def set_mit_gains(loaded: Loaded, kp: Sequence[float], kd: Sequence[float]) -> N
     for index, name in enumerate(loaded.joint_names):
         loaded.report["effective_values"]["joints"][name]["stiffness"] = kp[index]
         loaded.report["effective_values"]["joints"][name]["damping"] = kd[index]
+    _cache_kd(loaded, kd_tensor, kd)
 
 
 def _as_tensor(values, *, device):
@@ -578,27 +626,69 @@ def _as_tensor(values, *, device):
 
     if isinstance(values, torch.Tensor):
         return values.to(device=device, dtype=torch.float32)
-    return torch.as_tensor([float(value) for value in values], dtype=torch.float32, device=device)
+    return torch.as_tensor(values, dtype=torch.float32, device=device)
 
 
-def set_command(loaded: Loaded, q_des, qd_des, tau_ff) -> None:
-    expected = len(loaded.joint_names)
-    q_des = _as_tensor(q_des, device=loaded.device)
-    qd_des = _as_tensor(qd_des, device=loaded.device)
-    tau_values = [float(value) for value in tau_ff]
-    if q_des.numel() != expected or qd_des.numel() != expected or len(tau_values) != expected:
-        raise ValueError(f"command values must have one value per joint {loaded.joint_names}")
-    if any(value != 0.0 for value in tau_values):
-        raise ValueError("tau_ff must be zero for the Isaac Lab implicit actuator path")
+def _batch(loaded: Loaded, values, name: str):
+    values = _as_tensor(values, device=loaded.device)
+    joints = len(loaded.joint_names)
     num_envs = loaded.articulation.num_instances
+    if values.shape == (joints,):
+        return values.expand(num_envs, joints)
+    if values.shape != (num_envs, joints):
+        raise ValueError(
+            f"{name} must have shape ({joints},) or ({num_envs}, {joints}) for joints {loaded.joint_names}, "
+            f"got {tuple(values.shape)}"
+        )
+    return values
+
+
+def _clamp_position(loaded: Loaded, q_des):
+    import torch
+
+    # Hard limits, matching the MJCF ctrlrange that clamps the training targets.
+    return torch.clamp(q_des, loaded.joint_pos_limits[:, 0], loaded.joint_pos_limits[:, 1])
+
+
+def set_position_target(loaded: Loaded, q_des) -> None:
+    import torch
+
+    q_des = _batch(loaded, q_des, "q_des")
+    if not bool(torch.isfinite(q_des).all()):
+        raise ValueError("q_des must be finite")
+    q_des = _clamp_position(loaded, q_des)
     joint_ids = list(loaded.joint_ids)
-    target_command = loaded.articulation.actuators.target_command
-    target_command.set_position_index(value=q_des.reshape(1, expected).repeat(num_envs, 1), joint_ids=joint_ids)
-    target_command.set_velocity_index(value=qd_des.reshape(1, expected).repeat(num_envs, 1), joint_ids=joint_ids)
-    target_command.set_effort_index(
-        value=_as_tensor([0.0] * expected, device=loaded.device).reshape(1, expected).repeat(num_envs, 1),
-        joint_ids=joint_ids,
-    )
+    command = loaded.articulation.actuators.target_command
+    command.set_position_index(value=q_des, joint_ids=joint_ids)
+    command.set_velocity_index(value=loaded.zero_targets, joint_ids=joint_ids)
+    command.set_effort_index(value=loaded.zero_targets, joint_ids=joint_ids)
+
+
+def set_mit_command(loaded: Loaded, q_des, qd_des, tau_ff) -> None:
+    import torch
+
+    q_des = _batch(loaded, q_des, "q_des")
+    qd_des = _batch(loaded, qd_des, "qd_des")
+    tau_ff = _batch(loaded, tau_ff, "tau_ff")
+    for name, values in (("q_des", q_des), ("qd_des", qd_des), ("tau_ff", tau_ff)):
+        if not bool(torch.isfinite(values).all()):
+            raise ValueError(f"{name} must be finite")
+    q_des = _clamp_position(loaded, q_des)
+    if loaded.zero_kd_columns:
+        columns = list(loaded.zero_kd_columns)
+        nonzero = (tau_ff[:, columns] != 0.0).any(dim=0).tolist()
+        names = [loaded.joint_names[column] for column, bad in zip(columns, nonzero) if bad]
+        if names:
+            raise ValueError(
+                f"tau_ff must be zero on joints with kd == 0: {names}; "
+                "Isaac Lab folds tau_ff into the drive velocity target and needs kd > 0 on that joint"
+            )
+    velocity = qd_des + tau_ff / loaded.kd_safe
+    joint_ids = list(loaded.joint_ids)
+    command = loaded.articulation.actuators.target_command
+    command.set_position_index(value=q_des, joint_ids=joint_ids)
+    command.set_velocity_index(value=velocity, joint_ids=joint_ids)
+    command.set_effort_index(value=loaded.zero_targets, joint_ids=joint_ids)
 
 
 def step(loaded: Loaded) -> None:

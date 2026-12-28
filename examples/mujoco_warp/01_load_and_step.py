@@ -19,7 +19,8 @@ FINITE_FIELDS = ("qpos", "qvel", "qacc", "ctrl", "qfrc_actuator")
 
 def main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
-        description="Load a hand model into MuJoCo Warp, step it with zero torque and render the first and last frame."
+        description="Load a hand model into MuJoCo Warp, step it with ctrl = 0 so the model's own actuator gains hold "
+        "every joint at q = 0, and render the first and last frame."
     )
     assets.add_cli_args(parser)
     records.add_cli_args(parser)
@@ -73,7 +74,7 @@ def main(argv: list[str]) -> None:
             "duration_s": steps * timestep,
             "steps": steps,
             "timestep_s": timestep,
-            "control": "zero torque: ctrl = 0 on every motor",
+            "control": "position target 0 on every joint (ctrl = 0) with the hand model's kp/kd",
             "finite": finite,
             "max_abs_qpos_change_rad": float(np.abs(loaded.d.qpos.numpy()[0] - qpos0).max()),
             "first_step_s": step_s[0],
@@ -87,7 +88,8 @@ def main(argv: list[str]) -> None:
         }
         record = run.write(asset=asset.to_record(), load_report=loaded.report, results=results, rendering=RENDERING)
         print(
-            f"{steps} zero-torque steps ({steps * timestep:g} s at dt {timestep:g} s): finite {finite}, "
+            f"{steps} steps at ctrl = 0, held at q = 0 by the model's own actuator gains "
+            f"({steps * timestep:g} s at dt {timestep:g} s): finite {finite}, "
             f"max |dq| {results['max_abs_qpos_change_rad']:.4f} rad, "
             f"{results['step_time_ms']:.3f} ms/step, capacity usage {peak}"
         )
@@ -95,7 +97,7 @@ def main(argv: list[str]) -> None:
         print(f"artifacts: {len(frames)}")
     else:
         results = {"scene": scene.scene_record(args.hand, view), "nworld": NWORLD,
-                  "control": "zero torque: ctrl = 0 on every motor"}
+                  "control": "position target 0 on every joint (ctrl = 0) with the hand model's kp/kd"}
         record = run.write(asset=asset.to_record(), load_report=loaded.report, results=results, rendering=RENDERING)
         print(f"record: {record.resolve()}")
         print("artifacts: 0")

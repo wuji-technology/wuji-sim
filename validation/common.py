@@ -15,7 +15,7 @@ import numpy as np
 
 from wuji_sim import assets, records
 
-SIMULATORS = ("mujoco", "mujoco_warp", "isaaclab")
+SIMULATORS = ("mujoco", "mujoco_warp", "isaaclab", "motrixsim")
 REFERENCE_SIMULATOR = "mujoco"
 CHECKS = ("kinematics", "self_collision", "sim_agreement")
 RECORD_FORMAT = "wuji-sim-validation-record/1"
@@ -34,10 +34,10 @@ class ValidationError(RuntimeError):
 EXPECTED_ERRORS = (ValidationError, assets.AssetError, records.RecordError, FileExistsError)
 
 
-def add_cli_args(parser: argparse.ArgumentParser) -> None:
+def add_cli_args(parser: argparse.ArgumentParser, simulators: Sequence[str] = SIMULATORS) -> None:
     assets.add_cli_args(parser)
     records.add_cli_args(parser)
-    parser.add_argument("--simulator", required=True, choices=SIMULATORS)
+    parser.add_argument("--simulator", required=True, choices=simulators)
     parser.add_argument("--reference", type=Path, default=None,
                         help=f"JSON record written by the --simulator {REFERENCE_SIMULATOR} run of this check, with "
                              "its data file next to it; required for the other simulators")

@@ -15,24 +15,17 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from wuji_sim import conventions, framing, scene
+from wuji_sim import conventions, framing, scene, sensors
 
 # From the wuji-mjlab release below (https://github.com/wuji-technology/wuji-mjlab, Apache-2.0); paths are in that repo.
 HAND = "right"
-RELEASE_TAG = "v2026.10.22"
+RELEASE_TAG = "v2026.12.25"
 RELEASE_NAME = f"wuji-mjlab-{RELEASE_TAG}-assets"
 RELEASE_URL = f"https://github.com/wuji-technology/wuji-mjlab/releases/download/{RELEASE_TAG}/{RELEASE_NAME}.zip"
-RELEASE_BYTES = 246518648
-RELEASE_SHA256 = "3a2cc3362a2aec1df6db8ec1b4007174d2ccbf7595c968e33e2b542548d53654"
-GROUPS = {
-    "01": "01_single_axis",
-    "02": "02_continuous_single_axis",
-    "03": "03_continuous_multi_axis",
-    "04": "04_stable_grasp_rotation",
-    "05": "05_multi_axis_two_rotations",
-}
-DEFAULT_GROUP = "03"
-# The default replay is a clip in which the pen turns more than twice and all three simulators hold it to the end.
+RELEASE_BYTES = 123073451
+RELEASE_SHA256 = "93603abd7542a556de2acaa1f3d2f2feb76355291efed8d036d8bca05e514a9e"
+GROUP = "03_continuous_multi_axis"
+# The default replay is a clip in which the pen turns more than twice and all four simulators hold it to the end.
 DEFAULT_CLIP = "clip_005"
 DOWNLOAD_TIMEOUT_S = 60.0
 
@@ -47,14 +40,24 @@ AXIS_POINT_RADIUS_M = 0.10
 AXIS_POINT_TANH_SCALE_M = 0.15
 EXPECTED_CONFIG = {"control_mode": "reference_residual", "ctrl_dt": CONTROL_DT, "history_len": 0}
 
-# src/wuji_mjlab/tasks/pen_spin/config/wuji_hand2/hand2_constants.py: training wrist pose (m, wxyz) and MIT gains.
+# src/wuji_mjlab/tasks/pen_spin/config/wuji_hand2/hand2_constants.py: training wrist pose (m, wxyz).
 WRIST_POSE_W = (-0.028110361960901435, 0.00300004, 0.4952974018391883,
                 0.5416752204197018, 0.45451947767204376, 0.45451947767204376, 0.5416752204197018)
-MIT_KP = 3.0
-MIT_KD = (0.075, 0.07, 0.05, 0.05)
-AMPS_PER_MIT_UNIT = 1.9114709702965849
-TORQUE_CONSTANT = (0.4136, 0.3545, 0.2216, 0.1329, 0.4136, 0.1673, 0.1673, 0.1673, 0.4136, 0.1673, 0.1673, 0.1673,
-                   0.4136, 0.1673, 0.1673, 0.1673, 0.4461, 0.1115, 0.1115, 0.1115)
+# wuji-mjlab names the joints thumb to little finger, in conventions.JOINT_SUFFIXES order.
+POLICY_JOINTS = tuple(f"right_finger{finger}_joint{joint}" for finger in range(1, 6) for joint in range(1, 5))
+# Tolerance when checking the hand model's joint torque limits against the checkpoint's config.json.
+TORQUE_LIMIT_TOLERANCE_NM = 1e-3
+# Cutoff frequency of the physics-rate joint velocity low-pass sensor in wuji-mjlab pen-spin training; not in config.json.
+JOINT_VEL_CUTOFF_HZ = sensors.VELOCITY_FILTER_CUTOFF_HZ
+# HAND2_MUJOCO_IMPRATIO in src/wuji_mjlab/tasks/pen_spin/config/wuji_hand2/hand2_constants.py, trained with the
+# pyramidal friction cone that is also MuJoCo's default.
+IMPRATIO = 2.0
+IMPRATIO_REASON = "matches the impratio of wuji-mjlab pen-spin training"
+GAINS_SOURCE = "kp_nm_per_rad and kd_nm_s_per_rad of the checkpoint's config.json, mapped by its joint_order"
+# solref of the hand contact geoms in get_pen_spin_hand2_cfg (hand2_constants.py); the hand geoms have the higher
+# contact priority, so hand-pen and hand-hand contacts use it.
+CONTACT_SOLREF = (0.02, 1.5)
+TRAINING_REASON = "matches wuji-mjlab pen-spin training"
 
 # src/wuji_mjlab/assets/objects/aruco_pen250/xmls/pen_tracking.xml: a shaft along +x with a block on each end.
 PEN_BODY = "pen"
@@ -207,6 +210,33 @@ def observation(command, joint_pos, joint_vel, pen_pose_local, last_action) -> n
     return obs
 
 
+class JointVelocity:
+    """Joint velocities the policy observes: physics-rate joint velocity passed through a first-order ZOH low-pass
+    filter, matching the training environment's joint velocity sensor.
+
+    Starts at zero after construction or reset(), and updates once after each physics substep."""
+
+    def __init__(self, dt: float, cutoff_hz: float = JOINT_VEL_CUTOFF_HZ):
+        self._filter = sensors.JointVelocityFilter(dt, cutoff_hz, initial=np.zeros(JOINTS, dtype=np.float64))
+
+    @property
+    def value(self) -> np.ndarray:
+        return self._filter.value.copy()
+
+    def reset(self) -> None:
+        self._filter.reset(0.0)
+
+    def update(self, joint_vel) -> np.ndarray:
+        return self._filter.update(np.asarray(joint_vel, dtype=np.float64))
+
+    def record(self) -> dict:
+        return {
+            "method": "first-order ZOH low-pass on physics-rate joint velocity",
+            "dt_s": self._filter.dt,
+            "cutoff_hz": self._filter.cutoff,
+        }
+
+
 class ResidualAction:
     def __init__(self, config: dict):
         self._scale = float(config["action_scale"])
@@ -319,78 +349,108 @@ class Task:
     model: bytes = field(repr=False)
     config: dict
     source: dict
+    kp: np.ndarray = field(repr=False)
+    kd: np.ndarray = field(repr=False)
+    torque_limit: np.ndarray = field(repr=False)
 
     def describe(self) -> str:
-        return (f"pen-spinning policy {self.group} from wuji-mjlab {RELEASE_TAG}, clip {self.clip} "
+        return (f"pen-spinning policy of group {self.group} from wuji-mjlab {RELEASE_TAG}, clip {self.clip} "
                 f"({self.reference.num_steps} frames, {self.reference.num_steps * CONTROL_DT:.2f} s)")
 
     def record(self) -> dict:
-        return {**self.source, "config": self.config}
+        return {**self.source, "config": self.config, "gains_source": GAINS_SOURCE}
 
 
-def load(group: str, clip: str | None = None, cache_dir: Path | None = None, *, opener=None) -> Task:
-    if group not in GROUPS:
-        raise PenSpinError(f"group must be one of {sorted(GROUPS)}, got {group!r}")
+def _per_joint(config: dict, key: str) -> np.ndarray:
+    """`config[key]` in POLICY_JOINTS order, mapped by the names in `config["joint_order"]`."""
+    order, values = config.get("joint_order"), config.get(key)
+    if (not isinstance(order, list) or sorted(order) != sorted(POLICY_JOINTS) or not isinstance(values, list)
+            or len(values) != JOINTS):
+        raise PenSpinError(f"config.json must list {key} for the {JOINTS} joints {POLICY_JOINTS} in its joint_order, "
+                           f"got joint_order {order} and {key} {values}")
+    by_name = dict(zip(order, values))
+    return np.array([float(by_name[name]) for name in POLICY_JOINTS])
+
+
+def load(clip: str | None = None, cache_dir: Path | None = None, *, opener=None) -> Task:
     path = release_zip(cache_dir, opener=opener)
-    name = GROUPS[group]
-    checkpoint = f"{RELEASE_NAME}/pen_spin/checkpoints/{name}"
-    clips = f"{RELEASE_NAME}/pen_spin/data/rawdata/clips/{name}"
+    checkpoint = f"{RELEASE_NAME}/pen_spin/checkpoints/{GROUP}"
+    clips = f"{RELEASE_NAME}/pen_spin/data/rawdata/clips/{GROUP}"
+    clip = DEFAULT_CLIP if clip is None else clip
     try:
         with zipfile.ZipFile(path) as archive:
             config = json.loads(archive.read(f"{checkpoint}/config.json"))
             index = json.loads(archive.read(f"{clips}/index.json"))
             entries = {entry["clip_id"]: entry for entry in index["clips"]}
-            if clip is None:
-                clip = DEFAULT_CLIP if group == DEFAULT_GROUP else next(iter(entries))
             if clip not in entries:
-                raise PenSpinError(f"group {name} has no clip {clip!r}; its clips are {list(entries)}")
+                raise PenSpinError(f"group {GROUP} has no clip {clip!r}; its clips are {list(entries)}")
             model = archive.read(f"{checkpoint}/policy.onnx")
             with np.load(io.BytesIO(archive.read(f"{clips}/{entries[clip]['file']}")), allow_pickle=False) as data:
                 reference = Reference(data["reference_qpos"], data["wrist_pose_w"], data["object_pose_w"],
                                       data["link_pos_w"])
     except (KeyError, zipfile.BadZipFile, json.JSONDecodeError) as exc:
-        raise PenSpinError(f"{path} does not hold the expected files of group {name}: {exc!r}") from exc
+        raise PenSpinError(f"{path} does not hold the expected files of group {GROUP}: {exc!r}") from exc
     wrong = {key: config.get(key) for key, value in EXPECTED_CONFIG.items() if config.get(key) != value}
     if wrong or index.get("frame_dt") != CONTROL_DT:
-        raise PenSpinError(f"group {name} is not a {CONTROL_DT} s reference-residual policy: config {wrong}, clip "
+        raise PenSpinError(f"group {GROUP} is not a {CONTROL_DT} s reference-residual policy: config {wrong}, clip "
                            f"frame_dt {index.get('frame_dt')}")
+    kp, kd = _per_joint(config, "kp_nm_per_rad"), _per_joint(config, "kd_nm_s_per_rad")
+    torque_limit = _per_joint(config, "torque_limit_nm")
     source = {
         "url": RELEASE_URL,
         "release": RELEASE_TAG,
         "archive": str(path),
         "archive_sha256": RELEASE_SHA256,
-        "group": name,
+        "group": GROUP,
         "clip": clip,
         "clip_sha256": entries[clip]["sha256"],
         "policy_sha256": hashlib.sha256(model).hexdigest(),
         "frames": reference.num_steps,
         "frame_dt": CONTROL_DT,
     }
-    return Task(group=name, clip=clip, reference=reference, model=model, config=config, source=source)
+    return Task(group=GROUP, clip=clip, reference=reference, model=model, config=config, source=source, kp=kp, kd=kd,
+                torque_limit=torque_limit)
 
 
 def add_cli_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--group", choices=sorted(GROUPS), default=DEFAULT_GROUP,
-                        help="motion group of the published policy: " + ", ".join(GROUPS.values())
-                             + f" (default: {DEFAULT_GROUP})")
-    parser.add_argument("--clip", default=None,
-                        help=f"clip of the group to replay, for example clip_003 (default: {DEFAULT_CLIP} for group "
-                             f"{DEFAULT_GROUP}, the group's first clip for the others)")
+    parser.add_argument("--clip", default=DEFAULT_CLIP,
+                        help=f"clip of motion group {GROUP} to replay, clip_001 to clip_009 (default: {DEFAULT_CLIP})")
     parser.add_argument("--cache-dir", type=Path, default=None,
                         help=f"directory that holds {RELEASE_NAME}.zip; the archive is downloaded there on the first "
                              "run (default: $XDG_CACHE_HOME/wuji-sim, else ~/.cache/wuji-sim)")
 
 
-def gains() -> tuple[np.ndarray, np.ndarray]:
-    """Per-joint kp (N*m/rad) and kd (N*m*s/rad) the policy was trained with."""
-    scale = np.array(TORQUE_CONSTANT) * AMPS_PER_MIT_UNIT
-    return scale * MIT_KP, scale * np.tile(MIT_KD, JOINTS // len(MIT_KD))
+def check_torque_limits(task: Task, tau_limit) -> None:
+    """Refuses a hand model whose joint torque limits are not the ones the policy was trained with."""
+    difference = np.abs(task.torque_limit - np.asarray(tau_limit, dtype=np.float64))
+    worst = int(np.argmax(difference))
+    if difference[worst] > TORQUE_LIMIT_TOLERANCE_NM:
+        raise PenSpinError(f"the policy was trained with a torque limit of {task.torque_limit[worst]:.5f} N*m at "
+                           f"{conventions.JOINT_SUFFIXES[worst]} ({POLICY_JOINTS[worst]}), the hand model has "
+                           f"{float(tau_limit[worst]):.5f} N*m (tolerance {TORQUE_LIMIT_TOLERANCE_NM:g} N*m)")
+
+
+def _hand_joints(hand: str) -> tuple[str, ...]:
+    return tuple(conventions.HAND_PREFIXES[hand] + suffix for suffix in conventions.JOINT_SUFFIXES)
 
 
 def check_joint_order(joint_names, hand: str) -> None:
-    expected = tuple(conventions.HAND_PREFIXES[hand] + suffix for suffix in conventions.JOINT_SUFFIXES)
+    expected = _hand_joints(hand)
     if tuple(joint_names) != expected:
         raise PenSpinError(f"the policy needs the joints in the order {expected}, the model has {tuple(joint_names)}")
+
+
+def mujoco_overrides() -> dict:
+    """MuJoCo and MuJoCo Warp code overrides with the training's impratio and contact solref."""
+    return {
+        "option": {"impratio": {"value": IMPRATIO, "reason": IMPRATIO_REASON}},
+        "contact": {"geom_solref": {"value": list(CONTACT_SOLREF), "reason": TRAINING_REASON}},
+    }
+
+
+def motrixsim_overrides() -> dict:
+    """MotrixSim code overrides: the training's contact solref."""
+    return {group: values for group, values in mujoco_overrides().items() if group != "option"}
 
 
 def pen_shape() -> dict:

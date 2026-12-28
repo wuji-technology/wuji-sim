@@ -29,6 +29,14 @@ source = "default: MuJoCo Warp 3.11.0"
 value = 50
 unit = "count"
 
+[option.cone]
+value = "pyramidal"
+unit = "enum"
+
+[option.impratio]
+value = 1.0
+unit = "1"
+
 [contact]
 source = "default: MuJoCo 3.11.0"
 

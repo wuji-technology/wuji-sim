@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from wuji_sim import assets, conventions, framing, mit, profiles, records, scene, scene_isaaclab
+from wuji_sim import assets, conventions, framing, gains, profiles, records, scene, scene_isaaclab
 from wuji_sim.platforms import isaaclab as platform
 
 DEMO = "03_mit_tracking"
@@ -18,34 +18,29 @@ RENDERING = "Isaac Lab physics / Isaac Sim RTX camera rendering"
 VIDEO_FPS = 25
 VIDEO_CAMERA = scene.PREVIEW_CAMERA
 PARITY_THRESHOLD_FORMULA = "round_up_to_2_sig_figs(2 * observed_rad)"
-# Measured independently (PARITY_THRESHOLDS_SOURCE): a threshold derived from the run it gates always passes.
+# Measured independently of the run they gate: a threshold derived from that run would always pass.
 PARITY_THRESHOLDS_RAD: dict[str, dict[str, float]] | None = {
-    "l_thumb_cmc_flex": {"max_abs_rad": 0.031, "rms_rad": 0.013},
-    "l_thumb_cmc_abd": {"max_abs_rad": 0.031, "rms_rad": 0.011},
-    "l_thumb_mcp": {"max_abs_rad": 0.034, "rms_rad": 0.011},
-    "l_thumb_ip": {"max_abs_rad": 0.034, "rms_rad": 0.011},
-    "l_index_finger_mcp_flex": {"max_abs_rad": 0.042, "rms_rad": 0.015},
-    "l_index_finger_mcp_abd": {"max_abs_rad": 0.0045, "rms_rad": 0.0014},
-    "l_index_finger_pip": {"max_abs_rad": 0.059, "rms_rad": 0.021},
-    "l_index_finger_dip": {"max_abs_rad": 0.034, "rms_rad": 0.013},
-    "l_middle_finger_mcp_flex": {"max_abs_rad": 0.042, "rms_rad": 0.013},
-    "l_middle_finger_mcp_abd": {"max_abs_rad": 0.000032, "rms_rad": 0.000012},
-    "l_middle_finger_pip": {"max_abs_rad": 0.059, "rms_rad": 0.018},
-    "l_middle_finger_dip": {"max_abs_rad": 0.034, "rms_rad": 0.011},
-    "l_ring_finger_mcp_flex": {"max_abs_rad": 0.042, "rms_rad": 0.013},
-    "l_ring_finger_mcp_abd": {"max_abs_rad": 0.0022, "rms_rad": 0.00070},
-    "l_ring_finger_pip": {"max_abs_rad": 0.059, "rms_rad": 0.018},
-    "l_ring_finger_dip": {"max_abs_rad": 0.034, "rms_rad": 0.011},
-    "l_pinky_mcp_flex": {"max_abs_rad": 0.041, "rms_rad": 0.013},
-    "l_pinky_mcp_abd": {"max_abs_rad": 0.0044, "rms_rad": 0.0014},
-    "l_pinky_pip": {"max_abs_rad": 0.059, "rms_rad": 0.018},
-    "l_pinky_dip": {"max_abs_rad": 0.034, "rms_rad": 0.011},
+    "thumb_cmc_flex": {"max_abs_rad": 0.031, "rms_rad": 0.013},
+    "thumb_cmc_abd": {"max_abs_rad": 0.031, "rms_rad": 0.011},
+    "thumb_mcp": {"max_abs_rad": 0.034, "rms_rad": 0.011},
+    "thumb_ip": {"max_abs_rad": 0.034, "rms_rad": 0.011},
+    "index_finger_mcp_flex": {"max_abs_rad": 0.042, "rms_rad": 0.015},
+    "index_finger_mcp_abd": {"max_abs_rad": 0.0045, "rms_rad": 0.0014},
+    "index_finger_pip": {"max_abs_rad": 0.059, "rms_rad": 0.021},
+    "index_finger_dip": {"max_abs_rad": 0.034, "rms_rad": 0.013},
+    "middle_finger_mcp_flex": {"max_abs_rad": 0.042, "rms_rad": 0.013},
+    "middle_finger_mcp_abd": {"max_abs_rad": 0.000032, "rms_rad": 0.000012},
+    "middle_finger_pip": {"max_abs_rad": 0.059, "rms_rad": 0.018},
+    "middle_finger_dip": {"max_abs_rad": 0.034, "rms_rad": 0.011},
+    "ring_finger_mcp_flex": {"max_abs_rad": 0.042, "rms_rad": 0.013},
+    "ring_finger_mcp_abd": {"max_abs_rad": 0.0022, "rms_rad": 0.00070},
+    "ring_finger_pip": {"max_abs_rad": 0.059, "rms_rad": 0.018},
+    "ring_finger_dip": {"max_abs_rad": 0.034, "rms_rad": 0.011},
+    "pinky_mcp_flex": {"max_abs_rad": 0.041, "rms_rad": 0.013},
+    "pinky_mcp_abd": {"max_abs_rad": 0.0044, "rms_rad": 0.0014},
+    "pinky_pip": {"max_abs_rad": 0.059, "rms_rad": 0.018},
+    "pinky_dip": {"max_abs_rad": 0.034, "rms_rad": 0.011},
 }
-PARITY_THRESHOLDS_SOURCE: str | None = (
-    "independent MuJoCo vs Isaac Lab measurement, 2 deterministic runs: MuJoCo 03/05 run with its trajectory "
-    "output enabled, then Isaac Lab 03/05 run with --reference-trajectory pointed at that file; threshold = "
-    "observed x 2 rounded up to 2 significant figures"
-)
 TRAJECTORY_COLUMNS_NOTE = (
     "t_s then q_des:<joint> for every joint in results.control.joint_order, then q:<joint> for every joint in the "
     "same order; a --reference-trajectory file must share this header, joint order and an identical t_s grid"
@@ -123,16 +118,26 @@ def read_reference_trajectory(path: Path, joint_names: Sequence[str], t_expected
     return q_reference
 
 
+def _threshold_for(thresholds: dict[str, dict[str, float]] | None, name: str) -> dict[str, float] | None:
+    if thresholds is None:
+        return None
+    if name in thresholds:
+        return thresholds[name]
+    for prefix in conventions.HAND_PREFIXES.values():
+        if name.startswith(prefix):
+            return thresholds.get(name.removeprefix(prefix))
+    return None
+
+
 def parity_results(joint_names: Sequence[str], q_isaac: np.ndarray, q_reference: np.ndarray,
-                   thresholds: dict[str, dict[str, float]] | None, source: str | None) -> dict:
+                   thresholds: dict[str, dict[str, float]] | None) -> dict:
     diff = np.abs(q_isaac - q_reference)
     max_abs = np.max(diff, axis=0)
     rms = np.sqrt(np.mean(diff**2, axis=0))
-    has_fixed_threshold = thresholds is not None and any(name in thresholds for name in joint_names)
     joints = {}
     for j, name in enumerate(joint_names):
         observed = {"max_abs_rad": float(max_abs[j]), "rms_rad": float(rms[j])}
-        fixed = None if thresholds is None else thresholds.get(name)
+        fixed = _threshold_for(thresholds, name)
         threshold = None if fixed is None else {"max_abs_rad": float(fixed["max_abs_rad"]),
                                                  "rms_rad": float(fixed["rms_rad"])}
         joints[name] = {
@@ -142,13 +147,11 @@ def parity_results(joint_names: Sequence[str], q_isaac: np.ndarray, q_reference:
             "observed": observed,
             "threshold": threshold,
             "threshold_formula": PARITY_THRESHOLD_FORMULA,
-            "threshold_source": None if threshold is None else source,
             "pass": None if threshold is None else {key: observed[key] <= threshold[key] for key in observed},
         }
     return {
         "max_abs_rad": float(max_abs.max()),
         "rms_rad": float(rms.max()),
-        "threshold_source": source if has_fixed_threshold else None,
         "joints": joints,
     }
 
@@ -176,13 +179,13 @@ def comparison_figure(joint_names: Sequence[str], t: np.ndarray, q_isaac: np.nda
     for ax in axes[len(joint_names):]:
         ax.set_visible(False)
     fig.legend(handles=handles, loc="outside lower center", ncols=len(handles))
-    fig.suptitle(f"MIT tracking parity: isaaclab vs {reference_label}")
+    fig.suptitle(f"Tracking parity: isaaclab vs {reference_label}")
     return fig
 
 
 def main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
-        description="Track the preset pose sequence with MIT torque control on Isaac Lab."
+        description="Track the preset pose sequence with PD position control on Isaac Lab."
     )
     assets.add_cli_args(parser)
     records.add_cli_args(parser)
@@ -190,9 +193,8 @@ def main(argv: list[str]) -> None:
     parser.add_argument(
         "--reference-trajectory", type=Path, default=None,
         help="trajectory CSV from another platform's run of this demo (see results.trajectory.columns_note), with "
-             "the same joint order and an identical time grid; when given, results.parity reports the real "
-             "per-joint max/RMS |q_isaac - q_reference|, gated only against PARITY_THRESHOLDS_RAD if that fixed, "
-             "independently measured constant is configured for the joint (never computed from this comparison); "
+             "the same joint order and an identical time grid; results.parity then reports the per-joint max/RMS "
+             "|q_isaac - q_reference| and checks it against PARITY_THRESHOLDS_RAD for the joints listed there; "
              "headless only",
     )
     args = parser.parse_args(argv[1:])
@@ -222,27 +224,28 @@ def main(argv: list[str]) -> None:
                 camera = scene_isaaclab.add_camera(loaded, VIDEO_CAMERA, width=width, height=height,
                                                    fovy_deg=view.fovy_deg)
 
-            # Cameras need this reset; it replays physics from USD, discarding MIT gains and joint state set before it.
+            # Cameras need this reset; it replays physics from USD, discarding gains and joint state set before it.
             loaded.sim.reset()
 
             kp = np.full(n, scene.DEMO_KP)
             kd = np.full(n, scene.DEMO_KD)
             tau_ff = np.zeros(n)
-            stability = platform.mit_stability(loaded, kp, kd)
-            platform.set_mit_gains(loaded, kp, kd)
-            print(f"MIT stability ({stability['control_path']}): max ratio {stability['max_ratio']:.3f} "
+            stability = platform.check_gain_stability(loaded, kp, kd)
+            platform.set_gains(loaded, kp, kd)
+            print(f"gain stability: max kp*dt^2/I {stability['max_ratio']:.3f} "
                   f"at {stability['max_joint']} (dt {timestep:g} s, limit {stability['limit']:g})")
 
             zeros = [0.0] * n
             platform.set_joint_state(loaded, zeros, zeros)
 
             control = {
-                "law": "tau = clip(kp*(q_des-q) + kd*(qd_des-qd) + tau_ff, -tau_limit, tau_limit)",
+                "law": "tau = clip(kp*(clip(q_des, q_min, q_max) - q) + kd*(qd_des - qd) + tau_ff, -tau_limit, tau_limit)",
+                "command": "set_mit_command",
                 "kp": scene.DEMO_KP,
                 "kd": scene.DEMO_KD,
                 "tau_ff": 0.0,
                 "units": {"kp": "N*m/rad", "kd": "N*m*s/rad", "tau_ff": "N*m", "tau_limit": "N*m",
-                          "control_period": "s", "q": "rad", "qd": "rad/s"},
+                          "control_period": "s", "q": "rad", "qd": "rad/s", "qd_des": "rad/s"},
                 "control_period": timestep,
                 "joint_order": list(joint_names),
                 "actuator_ids": list(loaded.joint_ids),
@@ -266,15 +269,13 @@ def main(argv: list[str]) -> None:
                 with run.open_video(VIDEO_CAMERA, VIDEO_FPS) as video:
                     for step in range(n_steps):
                         q_des, qd_des = scene.tracking_reference(joint_names, step * timestep)
-                        q, qd = (np.asarray(values, dtype=np.float64) for values in platform.joint_state(loaded))
-                        cmd = mit.MitCommand(joint_names, q_des, qd_des, kp, kd, tau_ff)
-                        tau = mit.mit_torque(cmd, q, qd, tau_limit)
+                        q = np.asarray(platform.joint_state(loaded)[0], dtype=np.float64)
                         q_des_series[step] = q_des
                         q_series[step] = q
                         errors[step] = q_des - q
-                        saturated += np.abs(tau) >= tau_limit
-                        platform.set_command(loaded, q_des, qd_des, tau_ff)
+                        platform.set_mit_command(loaded, q_des, qd_des, tau_ff)
                         platform.step(loaded)
+                        saturated += np.abs(platform.applied_effort(loaded)) >= tau_limit
                         # Only a step makes a pose visible (docs/platforms.md), so frame 0 follows step 0.
                         if step == 0 or (step + 1) % frame_steps == 0:
                             video.append(
@@ -290,27 +291,13 @@ def main(argv: list[str]) -> None:
                 max_abs = np.max(np.abs(errors), axis=0)
 
                 parity = {"max_abs_rad": None, "rms_rad": None, "joints": {}, "figure": None,
-                         "threshold_formula": PARITY_THRESHOLD_FORMULA, "threshold_source": None,
-                         "reference": {"trajectory_csv": None, "label": None},
-                         "note": "pass --reference-trajectory <csv written by this script's own results.trajectory.csv schema "
-                                 "from another platform's run> to populate per-joint max_abs_rad/rms_rad; threshold/pass/"
-                                 "threshold_source stay null here because no reference trajectory was supplied this run "
-                                 "(PARITY_THRESHOLDS_RAD is a fixed table from an independent cross-platform measurement)"}
+                          "threshold_formula": PARITY_THRESHOLD_FORMULA,
+                          "reference": {"trajectory_csv": None, "label": None}}
                 if q_reference is not None:
                     reference_label = Path(args.reference_trajectory).stem
-                    parity.update(parity_results(joint_names, q_series, q_reference, PARITY_THRESHOLDS_RAD,
-                                                  PARITY_THRESHOLDS_SOURCE))
+                    parity.update(parity_results(joint_names, q_series, q_reference, PARITY_THRESHOLDS_RAD))
                     parity["reference"] = {"trajectory_csv": str(Path(args.reference_trajectory).resolve()),
                                            "label": reference_label}
-                    parity["note"] = (
-                        f"threshold/pass come from a fixed prior measurement (source: {PARITY_THRESHOLDS_SOURCE}); any "
-                        "joint missing from that table still reads back as threshold/pass/threshold_source null"
-                        if parity["threshold_source"] is not None else
-                        "observed per-joint max_abs_rad/rms_rad above are real measurements of this run; threshold/pass/"
-                        "threshold_source are null because no joint in this run has a fixed threshold in "
-                        "PARITY_THRESHOLDS_RAD (table unset, or none of this run's joints are in its independently "
-                        "measured key set) -- never fabricated here"
-                    )
                     fig = comparison_figure(joint_names, t, q_series, q_reference, reference_label)
                     parity["figure"] = str(run.save_figure("parity", fig).resolve())
                     print(f"parity vs {reference_label}: max abs diff {parity['max_abs_rad']:.4f} rad, "
@@ -358,11 +345,11 @@ def main(argv: list[str]) -> None:
 
                 def frame(t: float) -> None:
                     q_des, qd_des = scene.tracking_reference(joint_names, t % duration)
-                    platform.set_command(loaded, q_des, qd_des, tau_ff)
+                    platform.set_mit_command(loaded, q_des, qd_des, tau_ff)
                     platform.step(loaded)
 
                 scene.run_live(display, timestep, frame)
-        except (assets.AssetError, profiles.ProfileError, mit.MitStabilityError, records.RecordError,
+        except (assets.AssetError, profiles.ProfileError, gains.GainStabilityError, records.RecordError,
                 scene.JointTableError, ReferenceTrajectoryError, conventions.ViewerError, FileExistsError) as exc:
             # launch_simulation prints a full traceback for anything but SystemExit; exiting keeps the one-line error.
             print(f"error: {exc}", file=sys.stderr)
@@ -374,7 +361,7 @@ def main(argv: list[str]) -> None:
 if __name__ == "__main__":
     try:
         main(sys.argv)
-    except (assets.AssetError, profiles.ProfileError, mit.MitStabilityError, records.RecordError,
+    except (assets.AssetError, profiles.ProfileError, gains.GainStabilityError, records.RecordError,
             scene.JointTableError, ReferenceTrajectoryError, conventions.ViewerError, FileExistsError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.stdout.flush()

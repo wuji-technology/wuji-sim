@@ -4,12 +4,21 @@
 max_position_error = { value = 1e-6, unit = "m" }
 max_angle_error = { value = 1e-5, unit = "rad" }
 
+# A contact that starts or ends within float32 resolution can flip one step apart between float32 and float64
+# simulators, so the gated RMS skips steps within this window of a contact in the MuJoCo run.
+[sim_agreement]
+contact_window = { value = 0.2, unit = "s" }
+
 [sim_agreement.mujoco_warp]
 max_joint_rms_error = { value = 1e-6, unit = "rad" }
 
 # Isaac Lab uses PhysX implicit joint drives, not the MuJoCo actuator, so its agreement is reported, not gated.
 [sim_agreement.isaaclab]
 report_only = true
+
+# MotrixSim loads the same MJCF and steps in float32 like MuJoCo Warp, so its contact-free steps share that gate.
+[sim_agreement.motrixsim]
+max_joint_rms_error = { value = 1e-6, unit = "rad" }
 
 [self_collision.push]
 contact_required = true

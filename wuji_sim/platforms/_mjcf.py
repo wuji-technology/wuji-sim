@@ -1,18 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import mujoco
 
-from wuji_sim import mit, profiles
+from wuji_sim import gains, profiles
 
-REPLACEMENT_LABEL = "with override: position actuators replaced by integrated affine actuators"
-REPLACEMENT_REASON = (
-    "The hand model v2026.11.18 ships <position> actuators with built-in kp/kv; wuji-sim replaces each with a general actuator "
-    "whose affine bias integrates the same kp/kd and whose forcerange is the joint actuatorfrcrange"
-)
-OPTION_FIELDS = ("timestep", "integrator", "solver", "iterations", "tolerance", "ls_iterations")
+OPTION_FIELDS = ("timestep", "integrator", "solver", "iterations", "tolerance", "ls_iterations", "cone", "impratio")
 CONTACT_FIELDS = ("geom_friction", "geom_solref", "geom_solimp", "geom_condim")
 CONDIMS = (1, 3, 4, 6)
 TAU_LIMIT_LABEL = "with override: tau_limit"
@@ -25,6 +21,8 @@ INTEGRATORS = {
 }
 IMPLICIT_INTEGRATORS = ("implicit", "implicitfast")
 SOLVERS = {"PGS": mujoco.mjtSolver.mjSOL_PGS, "CG": mujoco.mjtSolver.mjSOL_CG, "Newton": mujoco.mjtSolver.mjSOL_NEWTON}
+CONES = {"pyramidal": mujoco.mjtCone.mjCONE_PYRAMIDAL, "elliptic": mujoco.mjtCone.mjCONE_ELLIPTIC}
+OPTION_ENUMS = {"integrator": INTEGRATORS, "solver": SOLVERS, "cone": CONES}
 JACOBIANS = {
     "dense": mujoco.mjtJacobian.mjJAC_DENSE,
     "sparse": mujoco.mjtJacobian.mjJAC_SPARSE,
@@ -36,17 +34,13 @@ EFFECTIVE_UNITS = {
     "armature": "kg*m^2",
     "actfrcrange": "N*m",
     "range": "rad",
-    "ctrlrange": "N*m",
-    "gainprm0": "1",
+    "ctrlrange": "rad",
+    "gainprm0": "N*m/rad",
     "biasprm": "[N*m, N*m/rad, N*m*s/rad]",
 }
-MIT_STABILITY_CRITERION = (
+GAIN_STABILITY_CRITERION = (
     "kp_j*dt^2/I_j < 4 for every integrated actuator joint; I_j is the diagonal of the compiled joint-space "
     "inertia matrix (mj_fullM, armature included) at the initial pose qpos0"
-)
-EXPLICIT_MIT_STABILITY_CRITERION = (
-    "kd_j*dt/I_j <= 2 for every explicit torque joint; I_j is the diagonal of the compiled joint-space inertia "
-    "matrix (mj_fullM, armature included) at the initial pose qpos0"
 )
 # None: the parameter names are model joint names, checked against the model in apply_profile.
 PROFILE_GROUPS = {
@@ -62,6 +56,8 @@ VALUE_RULES = {
     ("option", "iterations"): ("a positive integer", profiles.is_count),
     ("option", "tolerance"): ("a non-negative number", lambda v: profiles.is_number(v) and v >= 0),
     ("option", "ls_iterations"): ("a positive integer", profiles.is_count),
+    ("option", "cone"): (f"one of {list(CONES)}", lambda v: isinstance(v, str) and v in CONES),
+    ("option", "impratio"): ("a positive number", lambda v: profiles.is_number(v) and v > 0),
     ("contact", "geom_friction"): ("a list of 3 numbers", profiles.is_numbers(3)),
     ("contact", "geom_solref"): ("a list of 2 numbers", profiles.is_numbers(2)),
     ("contact", "geom_solimp"): ("a list of 5 numbers", profiles.is_numbers(5)),
@@ -90,91 +86,29 @@ def _is_position_actuator(act) -> bool:
     )
 
 
-# The hand model currently provides <position> actuators; replace them with general actuators for MIT control.
-def replace_position_actuators(spec: mujoco.MjSpec) -> dict:
-    hinges = [joint for joint in spec.joints if joint.type == mujoco.mjtJoint.mjJNT_HINGE]
-    actuators = list(spec.actuators)
+# wuji-sim drives the hand model's own <position> actuators: ctrl is the joint target, clamped to the MJCF ctrlrange.
+def position_actuators(spec: mujoco.MjSpec) -> dict[str, mujoco.MjsActuator]:
+    hinge_names = [joint.name for joint in spec.joints if joint.type == mujoco.mjtJoint.mjJNT_HINGE]
     by_joint = {}
-    for act in actuators:
+    for act in spec.actuators:
         if not _is_position_actuator(act):
             raise profiles.ProfileError(
-                f"actuator {act.name!r} is not a hand-model <position> actuator; the position-to-general "
-                "replacement is outdated for this MJCF and must be removed"
+                f"actuator {act.name!r} is not a hand-model <position> actuator; wuji-sim drives only the hand "
+                "model's <position> actuators"
             )
         if act.target in by_joint:
             raise profiles.ProfileError(f"joint {act.target!r} is driven by more than one <position> actuator")
         by_joint[act.target] = act
-    hinge_names = [joint.name for joint in hinges]
     if sorted(by_joint) != sorted(hinge_names):
         raise profiles.ProfileError(
-            f"<position> actuators drive {sorted(by_joint)}; the replacement expects one per hinge joint {hinge_names}"
+            f"<position> actuators drive {sorted(by_joint)}; expected one per hinge joint {hinge_names}"
         )
-    joints = []
-    for joint in hinges:
-        lo, hi = _floats(joint.actfrcrange)
-        if not (hi > 0 and lo == -hi):
-            raise profiles.ProfileError(f"joint {joint.name!r}: actuatorfrcrange {[lo, hi]} must be symmetric and non-zero")
-        act = by_joint[joint.name]
-        kp = float(act.gainprm[0])
-        kd = -float(act.biasprm[2])
-        joints.append(
-            {
-                "joint": joint.name,
-                "model_actuator": {
-                    "name": act.name,
-                    "type": "position",
-                    "kp": kp,
-                    "kv": kd,
-                    "ctrlrange": _floats(act.ctrlrange),
-                    "forcerange": _floats(act.forcerange),
-                },
-                "model_actfrcrange": [lo, hi],
-                "kp": kp,
-                "kd": kd,
-                "tau_limit": hi,
-                "control_path": mit.INTEGRATED_CONTROL_PATH,
-                "actuator": {
-                    "name": f"{joint.name}_actuator",
-                    "type": "general",
-                    "gaintype": "fixed",
-                    "biastype": "affine",
-                    "gainprm": [1.0, 0.0, 0.0],
-                    "biasprm": [0.0, -kp, -kd],
-                    "forcerange": [lo, hi],
-                    "forcelimited": True,
-                    "ctrllimited": False,
-                },
-            }
-        )
-    for act in actuators:
-        spec.delete(act)
-    for entry in joints:
-        actuator = spec.add_actuator(
-            name=entry["actuator"]["name"], target=entry["joint"], trntype=mujoco.mjtTrn.mjTRN_JOINT
-        )
-        actuator.set_to_motor()
-        actuator.gaintype = mujoco.mjtGain.mjGAIN_FIXED
-        actuator.biastype = mujoco.mjtBias.mjBIAS_AFFINE
-        for index, value in enumerate(entry["actuator"]["gainprm"]):
-            actuator.gainprm[index] = value
-        for index, value in enumerate(entry["actuator"]["biasprm"]):
-            actuator.biasprm[index] = value
-        actuator.forcelimited = mujoco.mjtLimited.mjLIMITED_TRUE
-        actuator.forcerange = entry["actuator"]["forcerange"]
-        actuator.ctrllimited = mujoco.mjtLimited.mjLIMITED_FALSE
-    return {
-        "kind": "actuator_replacement",
-        "label": REPLACEMENT_LABEL,
-        "temporary": True,
-        "reason": REPLACEMENT_REASON,
-        "control_path": mit.INTEGRATED_CONTROL_PATH,
-        "joints": joints,
-    }
+    return by_joint
 
 
 def apply_model_overrides(spec: mujoco.MjSpec, document: dict) -> list[dict]:
     hinges = {joint.name: joint for joint in spec.joints if joint.type == mujoco.mjtJoint.mjJNT_HINGE}
-    actuators = {act.name: act for act in spec.actuators}
+    actuators = position_actuators(spec)
     prefixes = {name[:2] for name in hinges if name.startswith(("l_", "r_"))}
     model_prefix = next(iter(prefixes)) if len(prefixes) == 1 else None
     other_prefix = {"l_": "r_", "r_": "l_"}.get(model_prefix)
@@ -192,17 +126,10 @@ def apply_model_overrides(spec: mujoco.MjSpec, document: dict) -> list[dict]:
                 raise profiles.ProfileError(f"{group}.{name}: {name!r} is not a hinge joint of this model")
             joint = hinges[name]
             value = entry["value"]
-            if group == "joint_armature":
-                baseline = float(joint.armature)
-                joint.armature = value
-            else:
-                baseline = float(joint.actfrcrange[1])
-                limit = [-value, value]
-                joint.actfrcrange = limit
-                actuator_name = f"{name}_actuator"
-                if actuator_name not in actuators:
-                    raise profiles.ProfileError(f"joint {name!r} has no actuator {actuator_name!r} for model torque override")
-                actuators[actuator_name].forcerange = limit
+            baseline = float(joint.actfrcrange[1])
+            limit = [-value, value]
+            joint.actfrcrange = limit
+            actuators[name].forcerange = limit
             applied.append({
                 "kind": "model_override",
                 "parameter": f"{group}.{name}",
@@ -260,13 +187,8 @@ def apply_profile(
         if missing:
             raise profiles.ProfileError(f"{group}: no entry for model joint(s) {missing} (profile {profile['path']})")
 
-    option = requested["option"]
-    spec.option.timestep = option["timestep"]
-    spec.option.integrator = INTEGRATORS[option["integrator"]]
-    spec.option.solver = SOLVERS[option["solver"]]
-    spec.option.iterations = option["iterations"]
-    spec.option.tolerance = option["tolerance"]
-    spec.option.ls_iterations = option["ls_iterations"]
+    for name, value in requested["option"].items():
+        setattr(spec.option, name, OPTION_ENUMS[name][value] if name in OPTION_ENUMS else value)
     contact = requested["contact"]
     for geom in spec.geoms:
         if geom.contype or geom.conaffinity:
@@ -290,24 +212,17 @@ def apply_tau_limits(spec: mujoco.MjSpec, tau_limits: Mapping) -> dict:
         raise profiles.ProfileError(
             f"tau_limit must name exactly the model's hinge joints: missing {missing}, unknown {unknown} ({where})"
         )
-    actuators = {act.name: act for act in spec.actuators}
-    actuator_list = []
-    for joint in hinges:
-        name = f"{joint.name}_actuator"
-        if name not in actuators:
-            raise profiles.ProfileError(f"joint {joint.name!r} has no actuator {name!r} to take its tau limit ({where})")
-        actuator_list.append(actuators[name])
+    actuators = position_actuators(spec)
     joints = {}
-    for joint, actuator in zip(hinges, actuator_list):
+    for joint in hinges:
         limit = [-values[joint.name], values[joint.name]]
         joints[joint.name] = {"baseline": _floats(joint.actfrcrange), "value": limit}
         joint.actfrcrange = limit
-        actuator.forcerange = limit
+        actuators[joint.name].forcerange = limit
     return {
         "kind": "tau_limit_override",
         "parameter": "tau_limit",
         "label": f"{TAU_LIMIT_LABEL} ({tau_limits['source']})",
-        "control_path": mit.INTEGRATED_CONTROL_PATH,
         "file": tau_limits["file"],
         "sha256": tau_limits["sha256"],
         "source": tau_limits["source"],
@@ -328,6 +243,8 @@ def read_option(opt) -> dict:
         "iterations": int(opt.iterations),
         "tolerance": float(opt.tolerance),
         "ls_iterations": int(opt.ls_iterations),
+        "cone": enum_name(CONES, opt.cone),
+        "impratio": float(opt.impratio),
         "jacobian": enum_name(JACOBIANS, opt.jacobian),
     }
 
@@ -357,8 +274,11 @@ class Loaded:
     actuator_ids: tuple[int, ...]
     tau_limit: tuple[float, ...]
     joint_inertia: tuple[float, ...]
+    # Each hand actuator's damping gain, -biasprm[aid, 2]: the MIT command's kd*qd_des feedforward uses it.
+    kd: list[float]
     report: dict
-    control_path: str = mit.INTEGRATED_CONTROL_PATH
+    # True while the host model's hand actuators carry a MIT feedforward in biasprm[aid, 0].
+    host_mit_active: bool = False
 
 
 @dataclass
@@ -370,7 +290,6 @@ class Build:
     profile: dict
     model_option: dict
     model_joint_values: dict
-    replacement: dict
     applied: list[dict]
     overrides_applied: list[dict]
     tau_overrides: list[dict]
@@ -381,6 +300,7 @@ class Build:
     actuator_ids: tuple[int, ...]
     tau_limit: tuple[float, ...]
     joint_inertia: tuple[float, ...]
+    kd: list[float]
 
     def loaded_fields(self) -> dict:
         return dict(
@@ -393,6 +313,7 @@ class Build:
             actuator_ids=self.actuator_ids,
             tau_limit=self.tau_limit,
             joint_inertia=self.joint_inertia,
+            kd=self.kd,
         )
 
 
@@ -410,7 +331,7 @@ def build(
     mjcf = Path(mjcf).resolve()
     spec = mujoco.MjSpec.from_file(str(mjcf))
     model_option = read_option(spec.option)
-    replacement = replace_position_actuators(spec)
+    actuators = position_actuators(spec)
     if scene is not None:
         scene(spec)
     model_joint_values = {
@@ -439,6 +360,7 @@ def build(
     for entry in tau_overrides:
         for name, joint in entry["joints"].items():
             joint["effective"] = _floats(model.jnt_actfrcrange[model.joint(name).id])
+    actuator_ids = tuple(model.actuator(actuators[name].name).id for name in joint_names)
     return Build(
         mjcf=mjcf,
         spec=spec,
@@ -447,7 +369,6 @@ def build(
         profile=profile,
         model_option=model_option,
         model_joint_values=model_joint_values,
-        replacement=replacement,
         applied=applied,
         overrides_applied=overrides_applied,
         tau_overrides=tau_overrides,
@@ -455,9 +376,10 @@ def build(
         joint_names=joint_names,
         qpos_adr=tuple(int(model.jnt_qposadr[j]) for j in hinge_ids),
         dof_adr=tuple(int(model.jnt_dofadr[j]) for j in hinge_ids),
-        actuator_ids=tuple(model.actuator(f"{name}_actuator").id for name in joint_names),
+        actuator_ids=actuator_ids,
         tau_limit=tuple(tau_limit),
         joint_inertia=_joint_inertia(model, data, hinge_ids),
+        kd=[-float(model.actuator_biasprm[aid, 2]) for aid in actuator_ids],
     )
 
 
@@ -470,19 +392,17 @@ def report(
     platform: str,
     arrays: Mapping[str, list],
     readouts: Mapping[str, Mapping[str, object]] | None = None,
+    *,
+    jacobian: bool = True,
 ) -> dict:
     """The load report. `arrays` holds REPORT_FIELDS of the model the simulation steps (one world); `readouts`
-    gives the effective values of profile groups this module does not read from the host model."""
+    gives the effective values of profile groups this module does not read from the host model. `jacobian=False`
+    leaves out the MuJoCo jacobian option, for a backend that has no such setting."""
     model = build.model
     params = build.profile["params"]
-    for entry in build.replacement["joints"]:
-        aid = model.actuator(entry["actuator"]["name"]).id
-        entry["actuator"]["forcerange_effective"] = _floats(arrays["actuator_forcerange"][aid])
-        entry["actuator"]["forcelimited_effective"] = bool(arrays["actuator_forcelimited"][aid])
-        entry["actuator"]["ctrllimited_effective"] = bool(arrays["actuator_ctrllimited"][aid])
-
     effective_option = read_option(model.opt)
-    requested_option = {name: params["option"][name]["value"] for name in OPTION_FIELDS}
+    option_fields = tuple(params["option"])
+    requested_option = {name: params["option"][name]["value"] for name in option_fields}
     collision = [g for g in range(model.ngeom) if model.geom_contype[g] or model.geom_conaffinity[g]]
     compiled_contact = {name: _unique(getattr(model, name).tolist(), collision) for name in CONTACT_FIELDS}
     contact = {
@@ -510,11 +430,7 @@ def report(
             entry["superseded"] = True
             continue
         joint_id = model.joint(name).id
-        dof = model.jnt_dofadr[joint_id]
-        entry["effective"] = (
-            float(arrays["dof_armature"][dof]) if group == "joint_armature"
-            else float(arrays["jnt_actfrcrange"][joint_id][1])
-        )
+        entry["effective"] = float(arrays["jnt_actfrcrange"][joint_id][1])
     option = {
         name: {
             "unit": params["option"][name]["unit"],
@@ -522,15 +438,16 @@ def report(
             "profile": requested_option[name],
             "effective": effective_option[name],
         }
-        for name in OPTION_FIELDS
+        for name in option_fields
     }
-    option["jacobian"] = {
-        "unit": "enum",
-        "model_source": build.model_option["jacobian"],
-        "profile": None,
-        "effective": effective_option["jacobian"],
-    }
-    replacement_by_joint = {entry["joint"]: entry for entry in build.replacement["joints"]}
+    if jacobian:
+        option["jacobian"] = {
+            "unit": "enum",
+            "model_source": build.model_option["jacobian"],
+            "profile": None,
+            "effective": effective_option["jacobian"],
+        }
+    actuator_ids = dict(zip(build.hinge_ids, build.actuator_ids))
     joints = {
         model.joint(j).name: {
             "model_armature": build.model_joint_values[model.joint(j).name]["armature"],
@@ -540,10 +457,9 @@ def report(
             "model_actfrcrange": build.model_joint_values[model.joint(j).name]["actfrcrange"],
             "actfrcrange": arrays["jnt_actfrcrange"][j],
             "range": arrays["jnt_range"][j],
-            "kp": replacement_by_joint[model.joint(j).name]["kp"],
-            "kd": replacement_by_joint[model.joint(j).name]["kd"],
+            "kp": arrays["actuator_gainprm"][actuator_ids[j]][0],
+            "kd": -arrays["actuator_biasprm"][actuator_ids[j]][2],
             "tau_limit": arrays["jnt_actfrcrange"][j][1],
-            "control_path": mit.INTEGRATED_CONTROL_PATH,
         }
         for j in build.hinge_ids
     }
@@ -561,18 +477,16 @@ def report(
     }
     return {
         "platform": platform,
-        "control_path": mit.INTEGRATED_CONTROL_PATH,
         "mjcf": str(build.mjcf),
         "profile": {
             "platform": build.profile["platform"],
             "file": build.profile["path"],
             "sha256": build.profile["sha256"],
         },
-        "labels": [REPLACEMENT_LABEL, mit.CONTROL_PATH_LABEL]
-        + [f"with override: {entry['parameter']}" for entry in (*build.applied, *build.overrides_applied)
-           if not entry.get("superseded")]
+        "labels": [f"with override: {entry['parameter']}" for entry in (*build.applied, *build.overrides_applied)
+                   if not entry.get("superseded")]
         + [entry["label"] for entry in build.tau_overrides],
-        "overrides": [build.replacement, *build.applied, *build.overrides_applied, *build.tau_overrides],
+        "overrides": [*build.applied, *build.overrides_applied, *build.tau_overrides],
         "option": option,
         "effective_values": {
             "units": {
@@ -589,36 +503,76 @@ def report(
     }
 
 
-def mit_stability(loaded: Loaded, kp: Sequence[float], kd: Sequence[float]) -> dict:
-    control_path = getattr(loaded, "control_path", None) or loaded.report.get(
-        "control_path", mit.INTEGRATED_CONTROL_PATH
-    )
-    integrated = control_path == mit.INTEGRATED_CONTROL_PATH
-    if integrated:
-        integrator = enum_name(INTEGRATORS, loaded.model.opt.integrator)
-        if integrator not in IMPLICIT_INTEGRATORS:
-            raise mit.MitStabilityError(
-                f"MIT integrated actuator stability check covers only the {' and '.join(IMPLICIT_INTEGRATORS)} "
-                f"integrators, got {integrator}: {integrator} integrates the actuator damping explicitly, which the "
-                "kp*dt^2/I bound does not cover; set option.integrator to implicitfast or implicit"
-            )
-    return mit.stability(
+def check_gain_stability(loaded: Loaded, kp: Sequence[float], kd: Sequence[float]) -> dict:
+    integrator = enum_name(INTEGRATORS, loaded.model.opt.integrator)
+    if integrator not in IMPLICIT_INTEGRATORS:
+        raise gains.GainStabilityError(
+            f"gain stability check covers only the {' and '.join(IMPLICIT_INTEGRATORS)} "
+            f"integrators, got {integrator}: {integrator} integrates the actuator damping explicitly, which the "
+            "kp*dt^2/I bound does not cover; set option.integrator to implicitfast or implicit"
+        )
+    return gains.stability(
         loaded.joint_names,
         loaded.joint_inertia,
         float(loaded.model.opt.timestep),
         kp,
         kd,
-        control_path=control_path,
-        criterion=MIT_STABILITY_CRITERION if integrated else EXPLICIT_MIT_STABILITY_CRITERION,
+        criterion=GAIN_STABILITY_CRITERION,
     )
 
 
 def set_host_gains(loaded: Loaded, kp: Sequence[float], kd: Sequence[float]) -> tuple[list[float], list[float]]:
-    kp, kd = mit.validate_gains(loaded.joint_names, kp, kd)
+    kp, kd = gains.validate_gains(loaded.joint_names, kp, kd)
     expected = len(loaded.joint_names)
     if len(loaded.actuator_ids) != expected:
         raise ValueError(f"loaded actuator count {len(loaded.actuator_ids)} does not match joints {expected}")
     for actuator_id, gain_kp, gain_kd in zip(loaded.actuator_ids, kp, kd):
+        loaded.model.actuator_gainprm[actuator_id, 0] = gain_kp
         loaded.model.actuator_biasprm[actuator_id, 1] = -gain_kp
         loaded.model.actuator_biasprm[actuator_id, 2] = -gain_kd
+    loaded.kd = kd
     return kp, kd
+
+
+def _check_joint_count(loaded: Loaded, name: str, values: Sequence[float]) -> None:
+    if len(values) != len(loaded.joint_names):
+        raise ValueError(f"{name} has {len(values)} values, expected one per joint ({len(loaded.joint_names)})")
+
+
+def _check_finite_joint_values(loaded: Loaded, name: str, values: Sequence[float]) -> list[float]:
+    _check_joint_count(loaded, name, values)
+    checked = [float(value) for value in values]
+    for joint, value in zip(loaded.joint_names, checked, strict=True):
+        if not math.isfinite(value):
+            raise ValueError(f"{name} for joint {joint!r} must be finite, got {value}")
+    return checked
+
+
+def set_host_position_target(loaded: Loaded, data: mujoco.MjData, q_des: Sequence[float]) -> None:
+    targets = _check_finite_joint_values(loaded, "q_des", q_des)
+    if loaded.host_mit_active:
+        for actuator_id in loaded.actuator_ids:
+            loaded.model.actuator_biasprm[actuator_id, 0] = 0.0
+        loaded.host_mit_active = False
+    for actuator_id, target in zip(loaded.actuator_ids, targets, strict=True):
+        data.ctrl[actuator_id] = target
+
+
+def set_host_mit_command(
+    loaded: Loaded,
+    data: mujoco.MjData,
+    q_des: Sequence[float],
+    qd_des: Sequence[float],
+    tau_ff: Sequence[float],
+) -> None:
+    """ctrl takes q_des (clamped to ctrlrange); biasprm[aid, 0] takes kd*qd_des + tau_ff, so the affine bias adds
+    kd*(qd_des - qd) + tau_ff to the PD term and the actuator forcerange caps the total torque."""
+    targets = _check_finite_joint_values(loaded, "q_des", q_des)
+    velocities = _check_finite_joint_values(loaded, "qd_des", qd_des)
+    torques = _check_finite_joint_values(loaded, "tau_ff", tau_ff)
+    for actuator_id, gain_kd, target, velocity, torque in zip(
+        loaded.actuator_ids, loaded.kd, targets, velocities, torques, strict=True
+    ):
+        data.ctrl[actuator_id] = target
+        loaded.model.actuator_biasprm[actuator_id, 0] = gain_kd * velocity + torque
+    loaded.host_mit_active = True

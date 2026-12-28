@@ -11,8 +11,8 @@ labels: bug
 ## Reproduction details
 
 - wuji-sim commit (`git rev-parse HEAD`):
-- wuji-hand2-2-description version (for example, `2026.11.18`):
-- Backend name and version:
+- wuji-hand2-2-description version (for example, `2026.12.21`):
+- Simulator name and version:
 
 ## Run record JSON
 

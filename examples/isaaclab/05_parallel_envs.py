@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from wuji_sim import assets, conventions, framing, mit, profiles, records, scene, scene_isaaclab
+from wuji_sim import assets, conventions, framing, gains, profiles, records, scene, scene_isaaclab
 from wuji_sim.platforms import isaaclab as platform
 
 DEMO = "05_parallel_envs"
@@ -21,7 +21,7 @@ MOTION_FRACTION = 0.5
 # Minimum visited-pose spread for an env's motion check to mean anything; a run below it aborts.
 MOTION_EPSILON_RAD = 1e-3
 ROOT_TOLERANCE_M = 1e-3
-CONTROL_LAW = "Isaac Lab ImplicitActuator PD (PhysX-integrated): tau = clip(kp*(q_des-q)+kd*(qd_des-qd), -tau_limit, tau_limit)"
+CONTROL_LAW = "tau = clip(kp*(clip(q_des, q_min, q_max) - q) + kd*(qd_des - qd) + tau_ff, -tau_limit, tau_limit)"
 
 
 def steps_per_frame(timestep: float) -> int:
@@ -49,19 +49,6 @@ def write_batch_joint_state(loaded: platform.Loaded, q: np.ndarray) -> None:
         position=position, velocity=torch.zeros_like(position), joint_ids=list(loaded.joint_ids)
     )
     loaded.sim.forward()
-
-
-def apply_batch_command(loaded: platform.Loaded, q_des: np.ndarray, qd_des: np.ndarray) -> None:
-    # Each env tracks its own reference; platform.set_command would broadcast one (n_joints,) target to all envs.
-    import torch
-
-    joint_ids = list(loaded.joint_ids)
-    target_command = loaded.articulation.actuators.target_command
-    q_tensor = torch.as_tensor(q_des, dtype=torch.float32, device=loaded.device)
-    qd_tensor = torch.as_tensor(qd_des, dtype=torch.float32, device=loaded.device)
-    target_command.set_position_index(value=q_tensor, joint_ids=joint_ids)
-    target_command.set_velocity_index(value=qd_tensor, joint_ids=joint_ids)
-    target_command.set_effort_index(value=torch.zeros_like(q_tensor), joint_ids=joint_ids)
 
 
 def batch_reference(joint_names: Sequence[str], num_envs: int, t: float) -> tuple[np.ndarray, np.ndarray]:
@@ -117,7 +104,7 @@ def main(argv: list[str]) -> None:
                 width, height = view.render_size
                 camera = scene_isaaclab.add_camera(loaded, VIDEO_CAMERA, width=width, height=height,
                                                    fovy_deg=view.fovy_deg)
-            # Cameras need this reset; it replays physics from USD, discarding MIT gains and joint state set before it.
+            # Cameras need this reset; it replays physics from USD, discarding gains and joint state set before it.
             loaded.sim.reset()
 
             joint_names = loaded.joint_names
@@ -136,15 +123,17 @@ def main(argv: list[str]) -> None:
                     f"{root_error_m:.3g} m (>= {ROOT_TOLERANCE_M:g} m)"
                 )
 
-            gains = {"kp": np.full(n, scene.DEMO_KP), "kd": np.full(n, scene.DEMO_KD)}
-            stability = platform.mit_stability(loaded, gains["kp"], gains["kd"])
-            platform.set_mit_gains(loaded, gains["kp"], gains["kd"])
+            demo_gains = {"kp": np.full(n, scene.DEMO_KP), "kd": np.full(n, scene.DEMO_KD)}
+            stability = platform.check_gain_stability(loaded, demo_gains["kp"], demo_gains["kd"])
+            platform.set_gains(loaded, demo_gains["kp"], demo_gains["kd"])
             print(
-                f"MIT stability ({stability['control_path']}): max ratio {stability['max_ratio']:.3f} "
+                f"gain stability: max kp*dt^2/I {stability['max_ratio']:.3f} "
                 f"at {stability['max_joint']} (dt {loaded.dt:g} s, limit {stability['limit']:g})"
             )
 
             timestep = float(loaded.dt)
+            # Every env's feedforward torque is zero; allocated once and reused by each set_mit_command call.
+            tau_ff_batch = np.zeros((args.num_envs, n))
             start_poses = [scene.POSES[env % len(scene.POSES)] for env in range(args.num_envs)]
             write_batch_joint_state(loaded, batch_reference(joint_names, args.num_envs, 0.0)[0])
             batch = {
@@ -167,7 +156,8 @@ def main(argv: list[str]) -> None:
                     for k in range(steps):
                         q_des, qd_des = batch_reference(joint_names, args.num_envs, k * timestep)
                         reference[k] = q_des
-                        apply_batch_command(loaded, q_des, qd_des)
+                        # Each env tracks its own reference, so every command is (num_envs, n_joints).
+                        platform.set_mit_command(loaded, q_des, qd_des, tau_ff_batch)
                         platform.step(loaded)
                         trace[k + 1] = batch_joint_state(loaded)
                         # Only a step makes a pose visible (see 02), so frame 0 follows step 0, still at the start pose.
@@ -242,9 +232,12 @@ def main(argv: list[str]) -> None:
                     },
                     "control": {
                         "law": CONTROL_LAW,
+                        "command": "set_mit_command",
                         "kp": scene.DEMO_KP,
                         "kd": scene.DEMO_KD,
-                        "units": {"kp": "N*m/rad", "kd": "N*m*s/rad", "period": "s"},
+                        "tau_ff": 0.0,
+                        "units": {"kp": "N*m/rad", "kd": "N*m*s/rad", "tau_ff": "N*m", "qd_des": "rad/s",
+                                  "period": "s"},
                         "period_s": timestep,
                         "stability": stability,
                     },
@@ -261,7 +254,8 @@ def main(argv: list[str]) -> None:
                 results = {
                     "scene": scene.scene_record(args.hand, view),
                     "batch": batch,
-                    "control": {"law": CONTROL_LAW, "kp": scene.DEMO_KP, "kd": scene.DEMO_KD, "stability": stability},
+                    "control": {"law": CONTROL_LAW, "command": "set_mit_command", "kp": scene.DEMO_KP,
+                                "kd": scene.DEMO_KD, "tau_ff": 0.0, "stability": stability},
                 }
                 record_path = run.write(asset=asset.to_record(), load_report=loaded.report, results=results,
                                         rendering=RENDERING)
@@ -274,17 +268,18 @@ def main(argv: list[str]) -> None:
 
                 def frame(t: float) -> None:
                     q_des, qd_des = batch_reference(joint_names, args.num_envs, t)
-                    apply_batch_command(loaded, q_des, qd_des)
+                    platform.set_mit_command(loaded, q_des, qd_des, tau_ff_batch)
                     platform.step(loaded)
 
                 scene.run_live(display, timestep, frame)
         except (
             assets.AssetError,
             profiles.ProfileError,
-            mit.MitStabilityError,
+            gains.GainStabilityError,
             records.RecordError,
             scene.JointTableError,
             RuntimeError,
+            conventions.ViewerError,
             FileExistsError,
         ) as exc:
             # launch_simulation prints a full traceback for anything but SystemExit; exiting keeps the one-line error.
@@ -300,7 +295,7 @@ if __name__ == "__main__":
     except (
         assets.AssetError,
         profiles.ProfileError,
-        mit.MitStabilityError,
+        gains.GainStabilityError,
         records.RecordError,
         scene.JointTableError,
         RuntimeError,

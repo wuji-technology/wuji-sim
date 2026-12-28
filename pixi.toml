@@ -19,7 +19,7 @@ imageio-ffmpeg = "==0.6.0"
 matplotlib = ">=3.10,<4"
 # Example 06 runs its published pen-spinning policy with ONNX Runtime on the CPU.
 onnxruntime = "==1.23.2"
-wuji-hand2-2-description = "==2026.11.18"
+wuji-hand2-2-description = "==2026.12.21"
 wuji-sim = { path = ".", editable = true }
 
 [target.unix.activation.env]
@@ -30,10 +30,19 @@ MUJOCO_GL = "${MUJOCO_GL:-egl}"
 mujoco-warp = "==3.11.0"
 warp-lang = "==1.17.0"
 
+# motrixsim-core 1.0.0 pins absl-py==2.1.0, so this feature uses its own solve group.
+[feature.motrixsim.pypi-dependencies]
+motrixsim = "==1.0.0"
+
+# Bundle a Vulkan loader for the MotrixSim renderer.
+[feature.motrixsim.dependencies]
+libvulkan-loader = "==1.4.363.0"
+
 
 [environments]
 mujoco = { solve-group = "default" }
 mujoco-warp = { features = ["mujoco-warp"], solve-group = "default" }
+motrixsim = { features = ["motrixsim"], solve-group = "motrixsim" }
 isaaclab = { features = ["isaaclab"], no-default-feature = true, solve-group = "isaaclab" }
 
 [feature.isaaclab.dependencies]
@@ -74,7 +83,7 @@ mujoco = "==3.12.0"
 matplotlib = ">=3.10,<4"
 imageio = "==2.37.3"
 imageio-ffmpeg = "==0.6.0"
-wuji-hand2-2-description = "==2026.11.18"
+wuji-hand2-2-description = "==2026.12.21"
 wuji-sim = { path = ".", editable = true }
 
 [feature.isaaclab.target.unix.activation.env]

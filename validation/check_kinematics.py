@@ -15,6 +15,7 @@ from wuji_sim.platforms import isaaclab as isaac_platform
 from wuji_sim.platforms import mujoco as mujoco_platform
 
 CHECK = "kinematics"
+SIMULATORS = ("mujoco", "mujoco_warp", "isaaclab", "motrixsim")
 VIEW_KIND = "tracking"
 DEFAULT_SAMPLES = 200
 DEFAULT_SEED = 7
@@ -35,6 +36,8 @@ FORWARD_KINEMATICS = {
                    "Data.xpos and Data.xmat read back from the device (float32)",
     "isaaclab": "wuji_sim.platforms.isaaclab.set_joint_state (write_joint_state_to_sim with zero velocity, then "
                 "sim.forward()), then articulation.data.body_link_pose_w (float32) with (x, y, z, w) quaternions",
+    "motrixsim": "one world per configuration set by wuji_sim.platforms.motrixsim.set_state (SceneData.reset with "
+                 "forward kinematics), then SceneModel.get_link_poses with (x, y, z, w) quaternions",
 }
 
 
@@ -323,7 +326,7 @@ def isaac_poses(run: Run) -> int:
                                  description_version=run.asset.expected_version, scene=scene_isaaclab.Scene())
     check_joint_order(loaded.joint_names, ref)
     zeros = [0.0] * len(loaded.joint_names)
-    isaac_platform.set_mit_gains(loaded, zeros, zeros)
+    isaac_platform.set_gains(loaded, zeros, zeros)
     names = [str(name) for name in loaded.articulation.body_names]
     count = len(ref["labels"])
     position = np.empty((count, len(names), 3))
@@ -337,6 +340,28 @@ def isaac_poses(run: Run) -> int:
         rotation[index] = common.quat_xyzw_to_matrix(pose[:, 3:7])
     return finish(run, names, position, rotation, readback,
                   {"root_rotation_check": root_rotation_check(ref, names, rotation)})
+
+
+def run_motrixsim(run: Run) -> int:
+    from wuji_sim.platforms import motrixsim as platform
+
+    ref = run.ref
+    count = len(ref["labels"])
+    loaded = platform.load(run.asset.mjcf, nworld=count,
+                           scene=lambda spec: scene.add_scene(spec, run.args.hand, run.view),
+                           description_version=run.asset.expected_version)
+    check_joint_order(loaded.joint_names, ref)
+    qpos = np.tile(loaded.model.qpos0, (count, 1))
+    qpos[:, list(loaded.qpos_adr)] = ref["q"]
+    platform.set_state(loaded, qpos)
+    scene_model = loaded.scene_model
+    names = [name for name in scene_model.link_names if name and not name.startswith(SCENE_BODY_PREFIX)]
+    poses = np.asarray(scene_model.get_link_poses(loaded.scene_data,
+                                                  indices=[scene_model.get_link_index(name) for name in names]),
+                       dtype=np.float64)
+    readback = platform.joint_state(loaded)[0]
+    return finish(run, names, poses[..., :3], common.quat_xyzw_to_matrix(poses[..., 3:7]), readback,
+                  {"nworld": count})
 
 
 def run_isaac(run: Run) -> int:
@@ -354,7 +379,7 @@ def main(argv: list[str]) -> int:
         description="Compare a simulator's forward kinematics with MuJoCo's: the pose of every link relative to the "
                     "root link over fixed joint configurations."
     )
-    common.add_cli_args(parser)
+    common.add_cli_args(parser, simulators=SIMULATORS)
     parser.add_argument("--samples", type=non_negative_int, default=None,
                         help=f"random configurations after the presets (--simulator mujoco only; default "
                              f"{DEFAULT_SAMPLES})")
@@ -385,6 +410,8 @@ def main(argv: list[str]) -> int:
         return run_mujoco(run)
     if args.simulator == "mujoco_warp":
         return run_warp(run)
+    if args.simulator == "motrixsim":
+        return run_motrixsim(run)
     return run_isaac(run)
 
 

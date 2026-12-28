@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from wuji_sim import assets, conventions, framing, mit, profiles, records, scene, scene_isaaclab
+from wuji_sim import assets, conventions, framing, gains, profiles, records, scene, scene_isaaclab
 from wuji_sim.platforms import isaaclab as platform
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "_shared"))
@@ -19,7 +19,7 @@ DEMO = "06_pen_spin"
 RENDERING = "Isaac Lab physics / Isaac Sim RTX camera rendering"
 VIDEO_FPS = 25
 VIDEO_CAMERA = scene.PREVIEW_CAMERA
-CONTROL_LAW = "tau = clip(kp*(q_des-q) + kd*(qd_des-qd) + tau_ff, -tau_limit, tau_limit)"
+CONTROL_LAW = "tau = clip(kp*(clip(q_des, q_min, q_max) - q) - kd*qd, -tau_limit, tau_limit)"
 PEN_PRIM = "/World/envs/env_0/Pen"
 WRIST_TOLERANCE_M = 1e-4
 WRIST_TOLERANCE_DEG = 1e-2
@@ -28,6 +28,10 @@ CUBE_FACE_AXES = (((0, 0, -1), (0, -1, 0)), ((0, 0, 1), (0, -1, 0)), ((1, 0, 0),
                   ((1, 0, 0), (0, 0, -1)), ((1, 0, 0), (0, -1, 0)), ((-1, 0, 0), (0, -1, 0)))
 # (column, row) corner signs in counterclockwise order seen from outside the face.
 FACE_CORNERS = ((-1, -1), (-1, 1), (1, 1), (1, -1))
+CONTACT_SOLREF_NOTE = (
+    f"the training contact solref {list(pen_spin.CONTACT_SOLREF)} is not applied: PhysX rigid contacts are not "
+    "parameterized by a time constant and damping ratio, so the profile's default material stays in effect"
+)
 
 
 def steps_per_frame(period: float) -> int:
@@ -176,12 +180,12 @@ def place_wrist(loaded: platform.Loaded, wrist: np.ndarray) -> None:
     angle = float(pen_spin.rotation_deg(current[3:], wrist[3:]))
     if offset > WRIST_TOLERANCE_M or angle > WRIST_TOLERANCE_DEG:
         raise pen_spin.PenSpinError(
-            f"the wrist is {offset:.2e} m and {angle:.2e} deg from the pose the policy was trained with")
+            f"the wrist is {offset:.2e} m and {angle:.2e} deg from the policy's wrist pose")
 
 
 def main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
-        description="Replay a published pen-spinning policy on the right hand under MIT torque control on Isaac Lab."
+        description="Replay a published pen-spinning policy on the right hand under PD position control on Isaac Lab."
     )
     assets.add_cli_args(parser)
     records.add_cli_args(parser)
@@ -193,7 +197,7 @@ def main(argv: list[str]) -> None:
 
     asset = assets.resolve(args.hand, args.asset_root, strict=args.strict)
     print(asset.describe())
-    task = pen_spin.load(args.group, args.clip, args.cache_dir)
+    task = pen_spin.load(args.clip, args.cache_dir)
     print(task.describe())
     reference = task.reference
     policy = pen_spin.Policy(task.model)
@@ -211,6 +215,7 @@ def main(argv: list[str]) -> None:
             pen = pen_scene.pen
             joint_names = loaded.joint_names
             pen_spin.check_joint_order(joint_names, args.hand)
+            pen_spin.check_torque_limits(task, loaded.tau_limit)
             timestep = float(loaded.dt)
             substeps = scene.whole_steps(pen_spin.CONTROL_DT, timestep)
             if args.headless:
@@ -219,25 +224,24 @@ def main(argv: list[str]) -> None:
                                                    fovy_deg=view.fovy_deg)
             loaded.sim.reset()
 
-            kp, kd = pen_spin.gains()
-            qd_des = np.zeros(len(joint_names))
-            tau_ff = np.zeros(len(joint_names))
-            stability = platform.mit_stability(loaded, kp, kd)
-            platform.set_mit_gains(loaded, kp, kd)
-            print(f"MIT stability ({stability['control_path']}): max ratio {stability['max_ratio']:.3f} "
+            kp, kd = task.kp, task.kd
+            zero_qd = np.zeros(len(joint_names))
+            stability = platform.check_gain_stability(loaded, kp, kd)
+            platform.set_gains(loaded, kp, kd)
+            print(f"gain stability: max kp*dt^2/I {stability['max_ratio']:.3f} "
                   f"at {stability['max_joint']} (dt {timestep:g} s, limit {stability['limit']:g})")
             place_wrist(loaded, wrist)
             residual = pen_spin.ResidualAction(task.config)
             last_action = np.zeros(pen_spin.ACTION_DIM, dtype=np.float32)
+            joint_vel = pen_spin.JointVelocity(timestep)
 
             control = {
                 "law": CONTROL_LAW,
                 "kp": kp.tolist(),
                 "kd": kd.tolist(),
-                "qd_des": 0.0,
-                "tau_ff": 0.0,
-                "gains_source": "the gains the policy was trained with",
-                "units": {"kp": "N*m/rad", "kd": "N*m*s/rad", "tau_ff": "N*m", "tau_limit": "N*m",
+                "gains_source": pen_spin.GAINS_SOURCE,
+                "joint_velocity_observation": joint_vel.record(),
+                "units": {"kp": "N*m/rad", "kd": "N*m*s/rad", "tau_limit": "N*m",
                           "control_period": "s", "physics_timestep": "s", "q": "rad", "qd": "rad/s"},
                 "control_period": pen_spin.CONTROL_DT,
                 "physics_timestep": timestep,
@@ -247,6 +251,7 @@ def main(argv: list[str]) -> None:
                 "tau_limit": list(loaded.tau_limit),
                 "stability": stability,
             }
+            contact = {"solref": None, "solref_note": CONTACT_SOLREF_NOTE}
 
             def pen_pose() -> np.ndarray:
                 return wuji_pose(pen.data.root_link_pose_w.torch[0].tolist())
@@ -258,30 +263,35 @@ def main(argv: list[str]) -> None:
                     device=loaded.device))
                 pen.write_root_velocity_to_sim_index(
                     root_velocity=torch.zeros((1, 6), dtype=torch.float32, device=loaded.device))
-                platform.set_joint_state(loaded, reference.joint_pos(step), qd_des)
+                platform.set_joint_state(loaded, reference.joint_pos(step), zero_qd)
                 residual.reset()
+                joint_vel.reset()
                 last_action = np.zeros(pen_spin.ACTION_DIM, dtype=np.float32)
 
-            def advance(step: int) -> None:
+            def advance(step: int, *, on_first_substep=None) -> None:
                 nonlocal last_action
                 if step > 0 and reference.restart(step):
                     reset(step)
-                q, qd = platform.joint_state(loaded)
+                q, _ = platform.joint_state(loaded)
                 pen_local = pen_spin.to_wrist_local(pen_pose(), wrist)
-                obs = pen_spin.observation(reference.command(step), q, qd, pen_local, last_action)
+                obs = pen_spin.observation(reference.command(step), q, joint_vel.value, pen_local, last_action)
                 last_action = policy(obs)
                 q_des = residual.step(last_action, reference.joint_pos(step))
-                platform.set_command(loaded, q_des, qd_des, tau_ff)
-                for _ in range(substeps):
+                platform.set_position_target(loaded, q_des)
+                for substep in range(substeps):
                     platform.step(loaded)
                     pen.update(timestep)
+                    _, qd = platform.joint_state(loaded)
+                    joint_vel.update(qd)
+                    if substep == 0 and on_first_substep is not None:
+                        on_first_substep()
 
             reset(0)
             scene_results = pen_spin.scene_record(args.hand, view, wrist)
             pen_results = {**pen_spin.pen_record(), "geometry": (
                 "a round white shaft with a block on each end that shows the marker labels of the real pen, built "
                 f"in code; the shaft collides as a {pen_spin.PEN_SHAFT_SIDES}-sided prism mesh, cooked as a convex "
-                "hull; mass and inertia are the training setup's values with the mass spread by volume")}
+                "hull; the inertia spreads the mass by volume over the shaft and both end blocks")}
             if args.headless:
                 frame_steps = steps_per_frame(pen_spin.CONTROL_DT)
                 scene_isaaclab.aim_camera(loaded, camera, view.camera_position, view.camera_target)
@@ -293,9 +303,8 @@ def main(argv: list[str]) -> None:
                 log = pen_spin.PenLog(reference, wrist)
                 log.start(pen_pose())
                 with run.open_video(VIDEO_CAMERA, VIDEO_FPS) as video:
-                    video.append(capture())
                     for step in range(reference.num_steps):
-                        advance(step)
+                        advance(step, on_first_substep=(lambda: video.append(capture())) if step == 0 else None)
                         log.update(step, pen_pose())
                         if (step + 1) % frame_steps == 0:
                             video.append(capture())
@@ -308,6 +317,7 @@ def main(argv: list[str]) -> None:
                     "scene": scene_results,
                     "policy": {**task.record(), "inference": policy.record()},
                     "control": control,
+                    "contact": contact,
                     "pen": pen_results,
                     "replay": replay,
                     "video": {"path": str(video_path), "camera": VIDEO_CAMERA, "fps": VIDEO_FPS, "frames": frames,
@@ -320,7 +330,7 @@ def main(argv: list[str]) -> None:
                 print("artifacts: 1")
             else:
                 results = {"scene": scene_results, "policy": {**task.record(), "inference": policy.record()},
-                           "control": control, "pen": pen_results}
+                           "control": control, "contact": contact, "pen": pen_results}
                 record_path = run.write(asset=asset.to_record(), load_report=loaded.report, results=results,
                                         rendering=RENDERING)
                 print(f"record: {record_path}")
@@ -331,7 +341,7 @@ def main(argv: list[str]) -> None:
                     advance(round(t / pen_spin.CONTROL_DT))
 
                 scene.run_live(display, pen_spin.CONTROL_DT, frame)
-        except (assets.AssetError, pen_spin.PenSpinError, profiles.ProfileError, mit.MitStabilityError,
+        except (assets.AssetError, pen_spin.PenSpinError, profiles.ProfileError, gains.GainStabilityError,
                 records.RecordError, conventions.ViewerError, FileExistsError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             sys.stdout.flush()
@@ -342,7 +352,7 @@ def main(argv: list[str]) -> None:
 if __name__ == "__main__":
     try:
         main(sys.argv)
-    except (assets.AssetError, pen_spin.PenSpinError, profiles.ProfileError, mit.MitStabilityError,
+    except (assets.AssetError, pen_spin.PenSpinError, profiles.ProfileError, gains.GainStabilityError,
             records.RecordError, conventions.ViewerError, FileExistsError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.stdout.flush()
